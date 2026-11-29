@@ -43,6 +43,9 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
 {
     private static final String SAMPLE_RATE_TOOLTIP = "Sample rate of both ports.  Rates above 6 MHz (3 MHz with " +
             "both ports) may drop samples, depending on the computer and USB controller: watch the USB Stream section.";
+    private static final String REFERENCE_TOOLTIP = "Corrects the Pluto's crystal in the Pluto itself, so the sample " +
+            "rate is corrected too.  Positive when the crystal runs fast.  This Pluto accepts %.2f to %.2f PPM; use " +
+            "the PPM under Frequency Correction for larger errors.  Use one or the other, not both.";
     private static final String GAIN_TOOLTIP = "Manual receive gain.  Select the Manual gain mode to use it.";
     private static final String SINGLE_RECEIVER_NOTE = "This Pluto has one receiver.  To use port 2, set it to " +
             "two-receiver mode once (ssh root@192.168.2.1, password analog):  fw_setenv attr_name compatible;  " +
@@ -182,16 +185,22 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
                     controller.getCurrentSampleRate()) / 1e6);
             getBandwidthSpinner().setDisable(bandwidth == 0);
             getRfPortCombo().getItems().setAll(controller.getRfPorts());
-            getRfPortCombo().setValue(controller.getRfPort());
             getRfPortCombo().setDisable(controller.getRfPorts().isEmpty());
-            getQuadratureCheckBox().setSelected(controller.isQuadratureTracking());
-            getRfDcCheckBox().setSelected(controller.isRfDcTracking());
-            getBasebandDcCheckBox().setSelected(controller.isBasebandDcTracking());
             getQuadratureCheckBox().setDisable(false);
             getRfDcCheckBox().setDisable(false);
             getBasebandDcCheckBox().setDisable(false);
-            getReferenceSpinner().getValueFactory().setValue(controller.getReferencePpm());
-            getReferenceSpinner().setDisable(!controller.isReferenceCorrectionAvailable());
+            double[] range = controller.getReferencePpmRange();
+
+            if(range != null && getReferenceSpinner().getValueFactory() instanceof
+                    SpinnerValueFactory.DoubleSpinnerValueFactory factory)
+            {
+                factory.setMin(range[0]);
+                factory.setMax(range[1]);
+                getReferenceSpinner().setTooltip(new Tooltip(String.format(REFERENCE_TOOLTIP, range[0], range[1])));
+            }
+
+            getReferenceSpinner().setDisable(range == null);
+            showAdvancedSettings(controller);
             getBufferSizeCombo().setValue(controller.getBufferSampleCount());
             getBufferSizeCombo().setDisable(false);
             getKernelBuffersCombo().setValue(controller.getKernelBufferCount());
@@ -219,6 +228,52 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         }
 
         getStreamView().update();
+    }
+
+    /**
+     * Shows the advanced settings that the Pluto reports, without applying them again.
+     */
+    private void showAdvancedSettings(PlutoTunerController controller)
+    {
+        boolean loading = isLoading();
+        setLoading(true);
+
+        try
+        {
+            getRfPortCombo().setValue(controller.getRfPort());
+            getQuadratureCheckBox().setSelected(controller.isQuadratureTracking());
+            getRfDcCheckBox().setSelected(controller.isRfDcTracking());
+            getBasebandDcCheckBox().setSelected(controller.isBasebandDcTracking());
+            getReferenceSpinner().getValueFactory().setValue(controller.getReferencePpm());
+        }
+        finally
+        {
+            setLoading(loading);
+        }
+    }
+
+    /**
+     * Applies an advanced setting, then shows what the Pluto reports, so that a refused setting snaps back.
+     * @return true if it was applied
+     */
+    private boolean applyAdvanced(String description, TunerAction action)
+    {
+        if(!hasStartedTuner() || isLoading())
+        {
+            return false;
+        }
+
+        boolean applied = applyToTuner(description, action);
+        PlutoTunerController controller = getTuner().getController();
+        controller.readAdvancedSettings();
+        showAdvancedSettings(controller);
+
+        if(applied)
+        {
+            save();
+        }
+
+        return applied;
     }
 
     private static String getPortModeText(PlutoPortMode mode)
@@ -416,10 +471,10 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mRfPortCombo.setOnAction(e -> {
                 String port = mRfPortCombo.getValue();
 
-                if(hasTuner() && !isLoading() && port != null && !port.equals(getTuner().getController().getRfPort()) &&
-                    applyToTuner("RF input [" + port + "]", () -> getTuner().getController().setRfPort(port)))
+                if(hasStartedTuner() && !isLoading() && port != null &&
+                    !port.equals(getTuner().getController().getRfPort()))
                 {
-                    save();
+                    applyAdvanced("RF input [" + port + "]", () -> getTuner().getController().setRfPort(port));
                 }
             });
         }
@@ -434,11 +489,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mQuadratureCheckBox = createTrackingCheckBox("IQ imbalance (quadrature)", "Removes the image of strong " +
                     "signals mirrored across the center frequency");
             mQuadratureCheckBox.setOnAction(e -> {
-                if(hasTuner() && !isLoading() && applyToTuner("quadrature tracking",
-                    () -> getTuner().getController().setQuadratureTracking(mQuadratureCheckBox.isSelected())))
-                {
-                    save();
-                }
+                applyAdvanced("quadrature tracking",
+                    () -> getTuner().getController().setQuadratureTracking(mQuadratureCheckBox.isSelected()));
             });
         }
 
@@ -452,11 +504,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mRfDcCheckBox = createTrackingCheckBox("RF DC offset", "Removes the DC spike at the center frequency " +
                     "(RF stage)");
             mRfDcCheckBox.setOnAction(e -> {
-                if(hasTuner() && !isLoading() && applyToTuner("RF DC offset tracking",
-                    () -> getTuner().getController().setRfDcTracking(mRfDcCheckBox.isSelected())))
-                {
-                    save();
-                }
+                applyAdvanced("RF DC offset tracking",
+                    () -> getTuner().getController().setRfDcTracking(mRfDcCheckBox.isSelected()));
             });
         }
 
@@ -470,11 +519,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mBasebandDcCheckBox = createTrackingCheckBox("Baseband DC offset", "Removes the DC spike at the center " +
                     "frequency (baseband stage)");
             mBasebandDcCheckBox.setOnAction(e -> {
-                if(hasTuner() && !isLoading() && applyToTuner("baseband DC offset tracking",
-                    () -> getTuner().getController().setBasebandDcTracking(mBasebandDcCheckBox.isSelected())))
-                {
-                    save();
-                }
+                applyAdvanced("baseband DC offset tracking",
+                    () -> getTuner().getController().setBasebandDcTracking(mBasebandDcCheckBox.isSelected()));
             });
         }
 
@@ -495,14 +541,11 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         {
             mReferenceSpinner = createSpinner(-PlutoTunerController.REFERENCE_PPM_LIMIT,
                     PlutoTunerController.REFERENCE_PPM_LIMIT, 0.0, 0.1, "%.2f");
-            mReferenceSpinner.setTooltip(new Tooltip("Corrects the Pluto's crystal in the Pluto itself, so the sample " +
-                    "rate is corrected too.  Positive when the crystal runs fast.  Use this or the PPM above, not " +
-                    "both: with a crystal correction set, set the PPM to 0 and let auto-PPM trim the rest."));
+            mReferenceSpinner.setTooltip(new Tooltip(String.format(REFERENCE_TOOLTIP, 0.0, 0.0)));
             mReferenceSpinner.valueProperty().addListener((observable, oldValue, value) -> {
-                if(hasTuner() && !isLoading() && value != null &&
-                    applyToTuner("crystal correction", () -> getTuner().getController().setReferencePpm(value)))
+                if(value != null && hasStartedTuner() && value != getTuner().getController().getReferencePpm())
                 {
-                    save();
+                    applyAdvanced("crystal correction", () -> getTuner().getController().setReferencePpm(value));
                 }
             });
         }

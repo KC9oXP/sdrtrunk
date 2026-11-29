@@ -264,6 +264,8 @@ public class PlutoTunerController extends TunerController
             mRfPorts = parseList(readOptional(mReceivers[0], ATTRIBUTE_RF_PORT_AVAILABLE));
             mRfPort = readOptional(mReceivers[0], ATTRIBUTE_RF_PORT);
             readReference();
+            mLog.info("PlutoSDR RF inputs " + mRfPorts + " (using " + mRfPort + "), crystal correction range " +
+                    (mReferenceRange != null ? Arrays.toString(getReferencePpmRange()) + " PPM" : "not available"));
 
             mSampleRate = null;
             mGainMode[0] = null;
@@ -615,10 +617,11 @@ public class PlutoTunerController extends TunerController
         setRfBandwidth(bandwidth);
         config.setRfBandwidth(bandwidth);
 
-        if(isReferenceCorrectionAvailable())
+        if(isReferenceCorrectionAvailable() && config.getReferencePpm() != mReferencePpm)
         {
-            double ppm = Math.clamp(config.getReferencePpm(), -REFERENCE_PPM_LIMIT, REFERENCE_PPM_LIMIT);
-            setReferencePpm(ppm);
+            double[] range = getReferencePpmRange();
+            double ppm = Math.clamp(config.getReferencePpm(), range[0], range[1]);
+            applyOptional("crystal correction", () -> setReferencePpm(ppm));
             config.setReferencePpm(mReferencePpm);
         }
 
@@ -633,6 +636,12 @@ public class PlutoTunerController extends TunerController
         {
             applyOptional("RF port", () -> setRfPort(config.getRfPort()));
         }
+
+        readAdvancedSettings();
+        config.setQuadratureTracking(mQuadratureTracking);
+        config.setRfDcTracking(mRfDcTracking);
+        config.setBasebandDcTracking(mBasebandDcTracking);
+        config.setRfPort(mRfPort);
 
         for(int receiver = 0; receiver < getReceiverCount(); receiver++)
         {
@@ -1215,8 +1224,7 @@ public class PlutoTunerController extends TunerController
      */
     public void setQuadratureTracking(boolean enabled) throws SourceException
     {
-        writeFlag(ATTRIBUTE_QUADRATURE_TRACKING, enabled, "quadrature tracking");
-        mQuadratureTracking = enabled;
+        mQuadratureTracking = writeFlag(ATTRIBUTE_QUADRATURE_TRACKING, enabled, "quadrature tracking");
     }
 
     public boolean isRfDcTracking()
@@ -1229,8 +1237,7 @@ public class PlutoTunerController extends TunerController
      */
     public void setRfDcTracking(boolean enabled) throws SourceException
     {
-        writeFlag(ATTRIBUTE_RF_DC_TRACKING, enabled, "RF DC offset tracking");
-        mRfDcTracking = enabled;
+        mRfDcTracking = writeFlag(ATTRIBUTE_RF_DC_TRACKING, enabled, "RF DC offset tracking");
     }
 
     public boolean isBasebandDcTracking()
@@ -1243,24 +1250,92 @@ public class PlutoTunerController extends TunerController
      */
     public void setBasebandDcTracking(boolean enabled) throws SourceException
     {
-        writeFlag(ATTRIBUTE_BB_DC_TRACKING, enabled, "baseband DC offset tracking");
-        mBasebandDcTracking = enabled;
+        mBasebandDcTracking = writeFlag(ATTRIBUTE_BB_DC_TRACKING, enabled, "baseband DC offset tracking");
     }
 
-    private void writeFlag(String attribute, boolean enabled, String description) throws SourceException
+    /**
+     * Writes an on/off attribute and reads it back.
+     * @return the state that the device reports after the write
+     * @throws SourceException if the write fails, or the device doesn't take the new state
+     */
+    private boolean writeFlag(String attribute, boolean enabled, String description) throws SourceException
     {
         getLock().lock();
 
         try
         {
-            if(mReceivers[0] != null)
+            if(mReceivers[0] == null)
             {
-                mReceivers[0].write(attribute, enabled ? "1" : "0");
+                return enabled;
             }
+
+            mReceivers[0].write(attribute, enabled ? "1" : "0");
+            boolean actual = readFlag(attribute, enabled);
+
+            if(actual != enabled)
+            {
+                throw new SourceException("PlutoSDR didn't take the " + description + " setting - it reports " +
+                        (actual ? "on" : "off"));
+            }
+
+            return actual;
         }
         catch(IioException e)
         {
             throw new SourceException("Can't set PlutoSDR " + description + " - " + e.getMessage(), e);
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * Reads an on/off attribute of the receivers.
+     * @param fallback when it can't be read
+     */
+    private boolean readFlag(String attribute, boolean fallback)
+    {
+        String value = mReceivers[0] != null ? readOptional(mReceivers[0], attribute) : null;
+        return value != null ? value.trim().startsWith("1") : fallback;
+    }
+
+    /**
+     * Reads the device's current advanced settings (tracking loops, RF port and crystal correction), so that the
+     * editor shows what the Pluto is actually using.
+     */
+    public void readAdvancedSettings()
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mReceivers[0] == null)
+            {
+                return;
+            }
+
+            mQuadratureTracking = readFlag(ATTRIBUTE_QUADRATURE_TRACKING, mQuadratureTracking);
+            mRfDcTracking = readFlag(ATTRIBUTE_RF_DC_TRACKING, mRfDcTracking);
+            mBasebandDcTracking = readFlag(ATTRIBUTE_BB_DC_TRACKING, mBasebandDcTracking);
+            String port = readOptional(mReceivers[0], ATTRIBUTE_RF_PORT);
+
+            if(port != null)
+            {
+                mRfPort = port.trim();
+            }
+
+            if(mPhy != null && mReferenceRange != null)
+            {
+                try
+                {
+                    mReferencePpm = getReferencePpm(mPhy.readLong(ATTRIBUTE_REFERENCE), mReferenceNominal);
+                }
+                catch(IioException e)
+                {
+                    mLog.debug("Can't read PlutoSDR reference clock - " + e.getMessage());
+                }
+            }
         }
         finally
         {
@@ -1293,12 +1368,14 @@ public class PlutoTunerController extends TunerController
             if(mReceivers[0] != null)
             {
                 mReceivers[0].write(ATTRIBUTE_RF_PORT, port);
-                mRfPort = port;
+                String actual = readOptional(mReceivers[0], ATTRIBUTE_RF_PORT);
+                mRfPort = actual != null ? actual.trim() : port;
             }
         }
         catch(IioException e)
         {
-            throw new SourceException("Can't select PlutoSDR RF port [" + port + "] - " + e.getMessage(), e);
+            throw new SourceException("The PlutoSDR doesn't accept RF input [" + port + "] - " + e.getMessage() +
+                    ".  The Pluto's receive connectors are wired to A_BALANCED.", e);
         }
         finally
         {
@@ -1323,10 +1400,29 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
+     * Range of the crystal correction that the device accepts, in PPM: {minimum, maximum}, or null when the
+     * correction isn't available.
+     */
+    public double[] getReferencePpmRange()
+    {
+        IioRange range = mReferenceRange;
+
+        if(range == null)
+        {
+            return null;
+        }
+
+        return new double[]{Math.ceil(getReferencePpm(range.minimum(), mReferenceNominal) * 100) / 100,
+                Math.floor(getReferencePpm(range.maximum(), mReferenceNominal) * 100) / 100};
+    }
+
+    /**
      * Corrects the Pluto's reference clock (crystal) frequency.  Unlike the PPM setting that all tuners have, which
      * moves the tuned frequency, this corrects the AD9363 itself, so the sample rate is corrected as well.  Use one or
-     * the other.
+     * the other.  The AD9363 retunes its clocks for the new reference, which it may refuse while it's streaming, so a
+     * refused change is tried again with the sample stream paused.
      * @param ppm correction, positive when the crystal runs fast
+     * @throws SourceException if the device doesn't accept the correction
      */
     public void setReferencePpm(double ppm) throws SourceException
     {
@@ -1334,17 +1430,71 @@ public class PlutoTunerController extends TunerController
 
         try
         {
-            if(mPhy != null && mReferenceRange != null)
+            if(mPhy == null || mReferenceRange == null)
             {
-                long reference = Math.clamp(getReferenceFrequency(ppm, mReferenceNominal), mReferenceRange.minimum(),
-                        mReferenceRange.maximum());
-                mPhy.writeLong(ATTRIBUTE_REFERENCE, reference);
-                mReferencePpm = getReferencePpm(reference, mReferenceNominal);
+                return;
             }
+
+            long reference = getReferenceFrequency(ppm, mReferenceNominal);
+
+            if(reference < mReferenceRange.minimum() || reference > mReferenceRange.maximum())
+            {
+                double[] range = getReferencePpmRange();
+                throw new SourceException(String.format("This PlutoSDR accepts a crystal correction of %.2f to " +
+                        "%.2f PPM.  Use the PPM setting under Frequency Correction for larger corrections.",
+                        range[0], range[1]));
+            }
+
+            try
+            {
+                mPhy.writeLong(ATTRIBUTE_REFERENCE, reference);
+            }
+            catch(IioException first)
+            {
+                if(!mStreaming)
+                {
+                    throw first;
+                }
+
+                mLog.info("PlutoSDR refused the crystal correction while streaming - pausing the stream to apply it");
+                boolean[] applied = {false};
+                IioException[] failure = {null};
+                restartStreamFor(() -> {
+                    try
+                    {
+                        mPhy.writeLong(ATTRIBUTE_REFERENCE, reference);
+                        applied[0] = true;
+                    }
+                    catch(IioException e)
+                    {
+                        failure[0] = e;
+                    }
+                });
+
+                if(!applied[0])
+                {
+                    throw failure[0] != null ? failure[0] : first;
+                }
+            }
+
+            //The AD9363 recalculates its clocks: set the sample rate and frequency again from the new reference
+            if(mSampleRate != null && mReceivers[0] != null)
+            {
+                mReceivers[0].writeLong(ATTRIBUTE_SAMPLE_RATE, mSampleRate.getRate());
+                writeBandwidth();
+            }
+
+            if(mLocalOscillator != null && mFrequencyController.getTunedFrequency() > 0)
+            {
+                mLocalOscillator.writeLong(ATTRIBUTE_FREQUENCY, mFrequencyController.getTunedFrequency());
+            }
+
+            mReferencePpm = getReferencePpm(mPhy.readLong(ATTRIBUTE_REFERENCE), mReferenceNominal);
         }
         catch(IioException e)
         {
-            throw new SourceException("Can't set PlutoSDR reference clock correction - " + e.getMessage(), e);
+            readAdvancedSettings();
+            throw new SourceException("The PlutoSDR didn't accept the crystal correction - " + e.getMessage(), e);
         }
         finally
         {
