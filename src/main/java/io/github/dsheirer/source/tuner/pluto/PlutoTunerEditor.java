@@ -45,8 +45,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             "both ports) may drop samples, depending on the computer and USB controller: watch the USB Stream section.";
     private static final String REFERENCE_TOOLTIP = "Corrects the Pluto's crystal in the Pluto itself (xo_correction), " +
             "so the sample rate is corrected too.  Positive when the crystal runs fast.  This Pluto accepts %.2f to " +
-            "%.2f PPM.  A change retunes all of the AD9363's clocks, so the stream pauses briefly.  Use this or the PPM " +
-            "under Frequency Correction, not both.  To keep a correction in the Pluto itself across power cycles: " +
+            "%.2f PPM; for a larger error use the PPM under Frequency Correction.  A change retunes all of the AD9363's " +
+            "clocks, so the stream pauses briefly.  Use this or the PPM under Frequency Correction, not both.  To keep a correction in the Pluto itself across power cycles: " +
             "ssh root@192.168.2.1, fw_setenv xo_correction <Hz>, reboot.";
     private static final String GAIN_TOOLTIP = "Manual receive gain.  Select the Manual gain mode to use it.";
     private static final String SINGLE_RECEIVER_NOTE = "This Pluto has one receiver.  To use port 2, set it to " +

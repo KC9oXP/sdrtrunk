@@ -118,6 +118,7 @@ public class PlutoTunerController extends TunerController
     static final int DMA_OVERFLOW = 0x4;
     private static final long OVERFLOW_CHECK_INTERVAL_NANOSECONDS = 250_000_000L;
     private static final long NOMINAL_REFERENCE_HZ = 40_000_000L;
+    private static final long START_RETRY_DELAY_MILLISECONDS = 1_500;
     private static final IioRange DEFAULT_FREQUENCY_RANGE = new IioRange(MINIMUM_TUNABLE_FREQUENCY_HZ, 1,
             MAXIMUM_TUNABLE_FREQUENCY_HZ);
     //Without a decimating FIR filter, the AD9363 sample rate range is 25/12 MHz to 61.44 MHz
@@ -206,6 +207,35 @@ public class PlutoTunerController extends TunerController
 
     @Override
     public void start() throws SourceException
+    {
+        try
+        {
+            startOnce();
+        }
+        catch(SourceException e)
+        {
+            //The Pluto's USB link sometimes fails the first transfers after it was idle or another program just closed
+            //it (libiio reports a broken pipe or a timeout).  A fresh context nearly always works.
+            mLog.warn("PlutoSDR didn't start (" + e.getMessage() + ") - retrying with a new USB connection");
+
+            try
+            {
+                Thread.sleep(START_RETRY_DELAY_MILLISECONDS);
+            }
+            catch(InterruptedException ie)
+            {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+
+            startOnce();
+        }
+    }
+
+    /**
+     * Opens the Pluto and applies the startup settings.
+     */
+    private void startOnce() throws SourceException
     {
         getLock().lock();
 
