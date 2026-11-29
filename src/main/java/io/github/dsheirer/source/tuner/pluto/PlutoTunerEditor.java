@@ -142,7 +142,6 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mAdvancedStatusLabel.setMaxWidth(420);
             mAdvancedStatusLabel.setStyle("-fx-text-fill: #e05050;");
             mAdvancedStatusLabel.setVisible(false);
-            mAdvancedStatusLabel.setManaged(false);
         }
 
         return mAdvancedStatusLabel;
@@ -153,7 +152,6 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         boolean show = text != null && !text.isBlank();
         getAdvancedStatusLabel().setText(show ? text : "");
         getAdvancedStatusLabel().setVisible(show);
-        getAdvancedStatusLabel().setManaged(show);
     }
 
     private PlutoStreamView getStreamView()
@@ -519,8 +517,22 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mRfPortCombo = new ComboBox<>();
             mRfPortCombo.setMaxWidth(Double.MAX_VALUE);
             mRfPortCombo.setDisable(true);
-            mRfPortCombo.setTooltip(new Tooltip("AD9363 RF input.  The Pluto's receive connectors are wired to " +
-                    "A_BALANCED: other inputs are only for modified boards."));
+            mRfPortCombo.setTooltip(new Tooltip("AD9363 RF input, for both receivers.  The Pluto's receive " +
+                    "connectors are wired to A_BALANCED: the other inputs are only for boards with those pins wired."));
+            mRfPortCombo.setConverter(new StringConverter<>()
+            {
+                @Override
+                public String toString(String port)
+                {
+                    return port == null ? "" : port + "  -  " + getRfPortHint(port);
+                }
+
+                @Override
+                public String fromString(String text)
+                {
+                    return text == null ? null : text.split("\\s+")[0];
+                }
+            });
             mRfPortCombo.setOnAction(e -> {
                 String port = mRfPortCombo.getValue();
 
@@ -533,6 +545,21 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         }
 
         return mRfPortCombo;
+    }
+
+    /**
+     * When an AD9363 RF input can be used.
+     */
+    static String getRfPortHint(String port)
+    {
+        return switch(port)
+        {
+            case "A_BALANCED" -> "Pluto RX connectors (use this)";
+            case "B_BALANCED", "C_BALANCED" -> "not wired on a Pluto; modified boards only";
+            case "A_N", "A_P", "B_N", "B_P", "C_N", "C_P" -> "one side of a balanced input; modified boards only";
+            case "TX_MONITOR1", "TX_MONITOR2", "TX_MONITOR1_2" -> "only while transmitting in TX monitor mode";
+            default -> "see the AD9361 documentation";
+        };
     }
 
     private CheckBox getQuadratureCheckBox()

@@ -1457,8 +1457,9 @@ public class PlutoTunerController extends TunerController
 
     /**
      * Range of the crystal correction that can be set, in PPM: {minimum, maximum}, or null when the correction isn't
-     * available.  The AD9361 driver only accepts a reference within a narrow window around the current one (about
-     * +/-19 Hz, 0.5 PPM, on 40 MHz), so larger corrections are made in steps through that window.
+     * available.  The driver's xo_correction_available window is centered on the current value, but its width is
+     * set by the clock-accuracy of the Pluto's devicetree (200 PPM on most, 0.5 PPM on some firmware), which limits
+     * the correction around 40 MHz.
      */
     public double[] getReferencePpmRange()
     {
@@ -1469,13 +1470,18 @@ public class PlutoTunerController extends TunerController
             return null;
         }
 
-        if(range.minimum() >= range.maximum())
+        //The driver reports a window around the current value; its width is what it allows around the nominal 40 MHz
+        long halfWidth = (range.maximum() - range.minimum()) / 2;
+
+        if(halfWidth <= 0)
         {
             double ppm = getReferencePpm(range.minimum(), mReferenceNominal);
             return new double[]{ppm, ppm};
         }
 
-        return new double[]{-REFERENCE_PPM_LIMIT, REFERENCE_PPM_LIMIT};
+        double limit = Math.min(REFERENCE_PPM_LIMIT,
+                Math.floor((halfWidth + 1) * 1e6 / mReferenceNominal * 100) / 100);
+        return new double[]{-limit, limit};
     }
 
     /**
@@ -1569,7 +1575,16 @@ public class PlutoTunerController extends TunerController
                         getReferencePpm(current, mReferenceNominal), window.minimum(), window.maximum()));
             }
 
-            mPhy.writeLong(ATTRIBUTE_REFERENCE, next);
+            try
+            {
+                mPhy.writeLong(ATTRIBUTE_REFERENCE, next);
+            }
+            catch(IioException e)
+            {
+                throw new IioException(String.format("it refused %d Hz (%.2f PPM).  This Pluto's firmware limits the " +
+                        "crystal correction; use the PPM under Frequency Correction for the rest", next,
+                        getReferencePpm(next, mReferenceNominal)), e);
+            }
         }
 
         mReferenceRange = IioRange.parse(mPhy.read(ATTRIBUTE_REFERENCE_AVAILABLE), mReferenceRange);
