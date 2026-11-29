@@ -34,6 +34,8 @@ import javafx.scene.control.Spinner;
 import javafx.scene.control.SpinnerValueFactory;
 import javafx.scene.control.Tooltip;
 import javafx.util.StringConverter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * PlutoSDR tuner editor: sample rate, receive ports, gain, the USB stream view and the AD9363's advanced settings.
@@ -66,6 +68,9 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
     private CheckBox mRfDcCheckBox;
     private CheckBox mBasebandDcCheckBox;
     private Spinner<Double> mReferenceSpinner;
+    private static final Logger LOG = LoggerFactory.getLogger(PlutoTunerEditor.class);
+    private Label mAdvancedStatusLabel;
+    private boolean mApplyingAdvanced;
     private ComboBox<Integer> mBufferSizeCombo;
     private ComboBox<Integer> mKernelBuffersCombo;
 
@@ -121,6 +126,34 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         advanced.addRow("", getRfDcCheckBox());
         advanced.addRow("", getBasebandDcCheckBox());
         advanced.addRow("Crystal PPM", getReferenceSpinner());
+        advanced.addRow("", getAdvancedStatusLabel());
+    }
+
+    /**
+     * Shows why an advanced setting was refused.  A label instead of a dialog: a dialog takes the mouse release
+     * from a spinner arrow, which then keeps stepping (and failing) on its own.
+     */
+    private Label getAdvancedStatusLabel()
+    {
+        if(mAdvancedStatusLabel == null)
+        {
+            mAdvancedStatusLabel = new Label();
+            mAdvancedStatusLabel.setWrapText(true);
+            mAdvancedStatusLabel.setMaxWidth(420);
+            mAdvancedStatusLabel.setStyle("-fx-text-fill: #e05050;");
+            mAdvancedStatusLabel.setVisible(false);
+            mAdvancedStatusLabel.setManaged(false);
+        }
+
+        return mAdvancedStatusLabel;
+    }
+
+    private void setAdvancedStatus(String text)
+    {
+        boolean show = text != null && !text.isBlank();
+        getAdvancedStatusLabel().setText(show ? text : "");
+        getAdvancedStatusLabel().setVisible(show);
+        getAdvancedStatusLabel().setManaged(show);
     }
 
     private PlutoStreamView getStreamView()
@@ -261,15 +294,32 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
      */
     private boolean applyAdvanced(String description, TunerAction action)
     {
-        if(!hasStartedTuner() || isLoading())
+        if(!hasStartedTuner() || isLoading() || mApplyingAdvanced)
         {
             return false;
         }
 
-        boolean applied = applyToTuner(description, action);
-        PlutoTunerController controller = getTuner().getController();
-        controller.readAdvancedSettings();
-        showAdvancedSettings(controller);
+        mApplyingAdvanced = true;
+        boolean applied = false;
+
+        try
+        {
+            action.run();
+            applied = true;
+            setAdvancedStatus(null);
+        }
+        catch(Exception e)
+        {
+            LOG.warn("PlutoSDR - couldn't apply the " + description + " setting - " + e.getMessage());
+            setAdvancedStatus("Couldn't apply the " + description + " setting - " + e.getMessage());
+        }
+        finally
+        {
+            PlutoTunerController controller = getTuner().getController();
+            controller.readAdvancedSettings();
+            showAdvancedSettings(controller);
+            mApplyingAdvanced = false;
+        }
 
         if(applied)
         {
@@ -451,11 +501,10 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mBandwidthSpinner.setTooltip(new Tooltip("Analog low-pass filter bandwidth of the receivers (0.2 to 56 " +
                     "MHz).  Narrower than the sample rate rejects strong signals just outside it."));
             mBandwidthSpinner.valueProperty().addListener((observable, oldValue, value) -> {
-                if(hasTuner() && !isLoading() && value != null && !getBandwidthAutoCheckBox().isSelected() &&
-                    applyToTuner("RF bandwidth", () -> getTuner().getController()
-                        .setRfBandwidth(Math.round(value * 1e6))))
+                if(hasTuner() && !isLoading() && value != null && !getBandwidthAutoCheckBox().isSelected())
                 {
-                    save();
+                    applyAdvanced("RF bandwidth", () -> getTuner().getController()
+                        .setRfBandwidth(Math.round(value * 1e6)));
                 }
             });
         }
@@ -547,7 +596,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
                     PlutoTunerController.REFERENCE_PPM_LIMIT, 0.0, 0.1, "%.2f");
             mReferenceSpinner.setTooltip(new Tooltip(String.format(REFERENCE_TOOLTIP, 0.0, 0.0)));
             mReferenceSpinner.valueProperty().addListener((observable, oldValue, value) -> {
-                if(value != null && hasStartedTuner() && value != getTuner().getController().getReferencePpm())
+                if(value != null && !isLoading() && hasStartedTuner() &&
+                        Math.abs(value - getTuner().getController().getReferencePpm()) >= 0.005)
                 {
                     applyAdvanced("crystal correction", () -> getTuner().getController().setReferencePpm(value));
                 }
