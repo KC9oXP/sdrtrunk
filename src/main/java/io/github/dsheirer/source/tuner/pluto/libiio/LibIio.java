@@ -86,6 +86,11 @@ public final class LibIio
     private final MethodHandle mDeviceFindChannel;
     private final MethodHandle mDeviceSetKernelBuffersCount;
     private final MethodHandle mDeviceCreateBuffer;
+    private final MethodHandle mDeviceAttrRead;
+    private final MethodHandle mDeviceAttrReadLonglong;
+    private final MethodHandle mDeviceAttrWriteLonglong;
+    private final MethodHandle mDeviceRegRead;
+    private final MethodHandle mDeviceRegWrite;
     private final MethodHandle mChannelEnable;
     private final MethodHandle mChannelDisable;
     private final MethodHandle mChannelAttrRead;
@@ -157,6 +162,14 @@ public final class LibIio
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
         mDeviceCreateBuffer = handle(lookup, "iio_device_create_buffer",
                 FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_LONG, JAVA_BOOLEAN), CAPTURE_ERRNO);
+        mDeviceAttrRead = handle(lookup, "iio_device_attr_read",
+                FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG));
+        mDeviceAttrReadLonglong = handle(lookup, "iio_device_attr_read_longlong",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
+        mDeviceAttrWriteLonglong = handle(lookup, "iio_device_attr_write_longlong",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG));
+        mDeviceRegRead = handle(lookup, "iio_device_reg_read", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
+        mDeviceRegWrite = handle(lookup, "iio_device_reg_write", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT));
         mChannelEnable = handle(lookup, "iio_channel_enable", FunctionDescriptor.ofVoid(ADDRESS));
         mChannelDisable = handle(lookup, "iio_channel_disable", FunctionDescriptor.ofVoid(ADDRESS));
         mChannelAttrRead = handle(lookup, "iio_channel_attr_read",
@@ -619,6 +632,122 @@ public final class LibIio
             }
 
             return buffer;
+        }
+        catch(IioException e)
+        {
+            throw e;
+        }
+        catch(Throwable t)
+        {
+            throw unexpected(t);
+        }
+    }
+
+    String deviceAttrRead(MemorySegment device, String attribute, String deviceName) throws IioException
+    {
+        try(Arena arena = Arena.ofConfined())
+        {
+            MemorySegment value = arena.allocate(STRING_ATTRIBUTE_LENGTH);
+            long result = (long)mDeviceAttrRead.invokeExact(device, arena.allocateFrom(attribute), value,
+                    (long)STRING_ATTRIBUTE_LENGTH);
+
+            if(result < 0)
+            {
+                throw error("Can't read [" + deviceName + "] attribute [" + attribute + "]", (int)result);
+            }
+
+            return value.getString(0).trim();
+        }
+        catch(IioException e)
+        {
+            throw e;
+        }
+        catch(Throwable t)
+        {
+            throw unexpected(t);
+        }
+    }
+
+    long deviceAttrReadLong(MemorySegment device, String attribute, String deviceName) throws IioException
+    {
+        try(Arena arena = Arena.ofConfined())
+        {
+            MemorySegment value = arena.allocate(JAVA_LONG);
+            int result = (int)mDeviceAttrReadLonglong.invokeExact(device, arena.allocateFrom(attribute), value);
+
+            if(result < 0)
+            {
+                throw error("Can't read [" + deviceName + "] attribute [" + attribute + "]", result);
+            }
+
+            return value.get(JAVA_LONG, 0);
+        }
+        catch(IioException e)
+        {
+            throw e;
+        }
+        catch(Throwable t)
+        {
+            throw unexpected(t);
+        }
+    }
+
+    void deviceAttrWriteLong(MemorySegment device, String attribute, long value, String deviceName) throws IioException
+    {
+        try(Arena arena = Arena.ofConfined())
+        {
+            int result = (int)mDeviceAttrWriteLonglong.invokeExact(device, arena.allocateFrom(attribute), value);
+
+            if(result < 0)
+            {
+                throw error("Can't write [" + deviceName + "] attribute [" + attribute + "] value [" + value + "]",
+                        result);
+            }
+        }
+        catch(IioException e)
+        {
+            throw e;
+        }
+        catch(Throwable t)
+        {
+            throw unexpected(t);
+        }
+    }
+
+    int deviceRegRead(MemorySegment device, int address, String deviceName) throws IioException
+    {
+        try(Arena arena = Arena.ofConfined())
+        {
+            MemorySegment value = arena.allocate(JAVA_INT);
+            int result = (int)mDeviceRegRead.invokeExact(device, address, value);
+
+            if(result < 0)
+            {
+                throw error("Can't read [" + deviceName + "] register [" + Integer.toHexString(address) + "]", result);
+            }
+
+            return value.get(JAVA_INT, 0);
+        }
+        catch(IioException e)
+        {
+            throw e;
+        }
+        catch(Throwable t)
+        {
+            throw unexpected(t);
+        }
+    }
+
+    void deviceRegWrite(MemorySegment device, int address, int value, String deviceName) throws IioException
+    {
+        try
+        {
+            int result = (int)mDeviceRegWrite.invokeExact(device, address, value);
+
+            if(result < 0)
+            {
+                throw error("Can't write [" + deviceName + "] register [" + Integer.toHexString(address) + "]", result);
+            }
         }
         catch(IioException e)
         {

@@ -41,6 +41,7 @@ public enum TunerType
     HYDRASDR_R828D("R828D"),
     LIMESDR("LimeSDR"),
     PLUTOSDR("PlutoSDR"),
+    PLUTOSDR_RX2("PlutoSDR RX2"),
     RAFAELMICRO_R820T("R820T"),
     RAFAELMICRO_R828D("R828D"),
     RSP_1("RSP1"),

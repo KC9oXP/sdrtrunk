@@ -67,6 +67,59 @@ public class IioDevice
     }
 
     /**
+     * Indicates if the device has a channel
+     * @param name such as voltage2
+     * @param output true for an output channel, false for an input channel
+     */
+    public boolean hasChannel(String name, boolean output)
+    {
+        return mLibIio.deviceFindChannel(mDevice, name, output).address() != 0;
+    }
+
+    /**
+     * Reads a device attribute as text.
+     */
+    public String read(String attribute) throws IioException
+    {
+        return mLibIio.deviceAttrRead(mDevice, attribute, mName);
+    }
+
+    /**
+     * Reads an integer device attribute.
+     */
+    public long readLong(String attribute) throws IioException
+    {
+        return mLibIio.deviceAttrReadLong(mDevice, attribute, mName);
+    }
+
+    /**
+     * Writes an integer device attribute.
+     */
+    public void writeLong(String attribute, long value) throws IioException
+    {
+        mLibIio.deviceAttrWriteLong(mDevice, attribute, value, mName);
+    }
+
+    /**
+     * Reads a device register (debug access).
+     * @param address of the register
+     */
+    public int readRegister(int address) throws IioException
+    {
+        return mLibIio.deviceRegRead(mDevice, address, mName);
+    }
+
+    /**
+     * Writes a device register (debug access).
+     * @param address of the register
+     * @param value to write
+     */
+    public void writeRegister(int address, int value) throws IioException
+    {
+        mLibIio.deviceRegWrite(mDevice, address, value, mName);
+    }
+
+    /**
      * Sets the number of kernel buffers for streaming, before creating a buffer.
      * @param count of buffers
      */

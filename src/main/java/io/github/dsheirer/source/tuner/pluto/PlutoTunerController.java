@@ -42,6 +42,7 @@ import io.github.dsheirer.source.tuner.pluto.libiio.IioException;
 import io.github.dsheirer.source.tuner.pluto.libiio.LibIio;
 import io.github.dsheirer.util.ThreadPool;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import org.slf4j.Logger;
@@ -54,12 +55,20 @@ import org.slf4j.LoggerFactory;
  * device and its transfers.  The libiio USB context is found by the USB serial number of the device at the bus and
  * port.  When the serial number can't be read, the context is used when it is the only PlutoSDR that libiio can see.
  *
- * The AD9363 receive chain is controlled through the ad9361-phy device: the RX local oscillator (altvoltage0
- * frequency), the sample rate and analog filter bandwidth (voltage0 sampling_frequency and rf_bandwidth) and the gain
- * (voltage0 gain_control_mode and hardwaregain).  Samples stream from the cf-ad9361-lpc device as interleaved 16-bit
- * I and Q values, which hold the 12-bit ADC samples.  The AD9363 tracks and removes DC offset and IQ imbalance itself.
+ * The receive chain is controlled through the ad9361-phy device: the RX local oscillator (altvoltage0 frequency), the
+ * sample rate and analog filter bandwidth (sampling_frequency and rf_bandwidth), the tracking loops, the RF port and the
+ * per-receiver gain (voltage0 for RX1 and voltage1 for RX2: gain_control_mode and hardwaregain).  Samples stream from
+ * the cf-ad9361-lpc device as interleaved 16-bit I and Q values (voltage0/1 for RX1, voltage2/3 for RX2), which hold
+ * the 12-bit ADC samples.
  *
- * Only the receive path is used.  The Pluto's transmitter is left as it is.
+ * Plutos in two-receiver (2r2t) mode, and the AD9361 boards, can receive on both ports.  The two receivers share one
+ * local oscillator and sample clock.  In {@link PlutoPortMode#BOTH} mode this controller is port 1, and a
+ * {@link PlutoPort2TunerController} is port 2: both stream from this controller's sample buffer and share its
+ * frequency, frequency correction, sample rate and lock.  Either port can move the shared frequency while the other
+ * port has no channels.
+ *
+ * The stream is monitored ({@link PlutoStreamMonitor}): throughput, delivered sample rate, and the overflows that the
+ * Pluto's DMA reports when samples are lost because the computer or USB link doesn't keep up.
  */
 public class PlutoTunerController extends TunerController
 {
@@ -76,57 +85,89 @@ public class PlutoTunerController extends TunerController
     public static final int GAIN_MINIMUM = 0;
     public static final int GAIN_MAXIMUM = 71;
     public static final int GAIN_DEFAULT = 50;
+    //Complex samples per receiver in each USB buffer.  Larger buffers are more efficient; smaller ones lower latency.
+    public static final List<Integer> BUFFER_SIZES = List.of(16_384, 32_768, 65_536, 131_072, 262_144, 524_288);
+    public static final int BUFFER_SIZE_DEFAULT = 131_072;
+    public static final List<Integer> KERNEL_BUFFER_COUNTS = List.of(2, 4, 8, 16);
+    public static final int KERNEL_BUFFER_COUNT_DEFAULT = 4;
+    public static final double REFERENCE_PPM_LIMIT = 100.0;
     static final String PHY_DEVICE = "ad9361-phy";
     static final String RX_DEVICE = "cf-ad9361-lpc";
     static final String LO_CHANNEL = "altvoltage0";
-    static final String RX_CHANNEL = "voltage0";
-    static final String I_CHANNEL = "voltage0";
-    static final String Q_CHANNEL = "voltage1";
+    static final String[] PHY_RX_CHANNELS = {"voltage0", "voltage1"};
+    static final String[] STREAM_CHANNELS = {"voltage0", "voltage1", "voltage2", "voltage3"};
     static final String ATTRIBUTE_FREQUENCY = "frequency";
     static final String ATTRIBUTE_FREQUENCY_AVAILABLE = "frequency_available";
     static final String ATTRIBUTE_SAMPLE_RATE = "sampling_frequency";
     static final String ATTRIBUTE_SAMPLE_RATE_AVAILABLE = "sampling_frequency_available";
     static final String ATTRIBUTE_BANDWIDTH = "rf_bandwidth";
+    static final String ATTRIBUTE_BANDWIDTH_AVAILABLE = "rf_bandwidth_available";
     static final String ATTRIBUTE_GAIN_MODE = "gain_control_mode";
     static final String ATTRIBUTE_GAIN_MODE_AVAILABLE = "gain_control_mode_available";
     static final String ATTRIBUTE_GAIN = "hardwaregain";
+    static final String ATTRIBUTE_RF_PORT = "rf_port_select";
+    static final String ATTRIBUTE_RF_PORT_AVAILABLE = "rf_port_select_available";
+    static final String ATTRIBUTE_QUADRATURE_TRACKING = "quadrature_tracking_en";
+    static final String ATTRIBUTE_RF_DC_TRACKING = "rf_dc_offset_tracking_en";
+    static final String ATTRIBUTE_BB_DC_TRACKING = "bb_dc_offset_tracking_en";
+    static final String ATTRIBUTE_REFERENCE = "xo_correction";
+    static final String ATTRIBUTE_REFERENCE_AVAILABLE = "xo_correction_available";
+    //ADI AXI DMA status register of cf-ad9361-lpc: bit 2 is set when the receive FIFO overflowed (samples were lost)
+    //and is cleared by writing it back.
+    static final int DMA_STATUS_REGISTER = 0x80000088;
+    static final int DMA_OVERFLOW = 0x4;
+    private static final long OVERFLOW_CHECK_INTERVAL_NANOSECONDS = 250_000_000L;
+    private static final long NOMINAL_REFERENCE_HZ = 40_000_000L;
     private static final IioRange DEFAULT_FREQUENCY_RANGE = new IioRange(MINIMUM_TUNABLE_FREQUENCY_HZ, 1,
             MAXIMUM_TUNABLE_FREQUENCY_HZ);
     //Without a decimating FIR filter, the AD9363 sample rate range is 25/12 MHz to 61.44 MHz
     private static final IioRange DEFAULT_SAMPLE_RATE_RANGE = new IioRange(2_083_334, 1, 61_440_000);
+    private static final IioRange DEFAULT_BANDWIDTH_RANGE = new IioRange(200_000, 1, 56_000_000);
     private static final float SAMPLE_SCALE = 1.0f / 2048.0f;
-    //Bytes per complex sample in the buffer: 16-bit I and 16-bit Q
-    private static final int SAMPLE_STEP_BYTES = 4;
-    //Complex samples per buffer.  Large buffers keep the USB transfers efficient: 26 milliseconds at 5 MHz.
-    private static final int BUFFER_SAMPLE_COUNT = 131_072;
-    private static final int KERNEL_BUFFER_COUNT = 4;
+    private static final int BYTES_PER_VALUE = 2;
     //Timeout for libiio operations, including waiting for a buffer of samples.  A buffer that doesn't arrive in this
     //time means that the device has stopped, such as when it's unplugged.
-    private static final int CONTEXT_TIMEOUT_MILLISECONDS = 2000;
-    private static final long STREAM_STOP_TIMEOUT_MILLISECONDS = 3000;
+    private static final int CONTEXT_TIMEOUT_MILLISECONDS = 3000;
+    private static final long STREAM_STOP_TIMEOUT_MILLISECONDS = 4000;
     private static final double USABLE_BANDWIDTH_PERCENT = 0.85;
 
     private final int mBus;
     private final String mPortAddress;
     private LibIio mLibIio;
     private IioContext mContext;
+    private IioDevice mPhy;
     private IioChannel mLocalOscillator;
-    private IioChannel mReceiver;
+    private final IioChannel[] mReceivers = new IioChannel[2];
     private IioDevice mReceiveDevice;
-    private IioChannel mInphase;
-    private IioChannel mQuadrature;
+    private final IioChannel[] mStreamChannels = new IioChannel[4];
+    private boolean mSecondReceiver;
     private PlutoDeviceInformation mDeviceInfo;
     private List<PlutoSampleRate> mSampleRates = List.of();
     private PlutoSampleRate mSampleRate;
     private List<PlutoGainMode> mGainModes = List.of();
-    private PlutoGainMode mGainMode;
-    private int mGain = GAIN_DEFAULT;
+    private final PlutoGainMode[] mGainMode = new PlutoGainMode[2];
+    private final int[] mGain = {GAIN_DEFAULT, GAIN_DEFAULT};
+    private PlutoPortMode mPortMode = PlutoPortMode.DEFAULT;
     private long mMinimumTunableFrequency = MINIMUM_TUNABLE_FREQUENCY_HZ;
     private long mMaximumTunableFrequency = MAXIMUM_TUNABLE_FREQUENCY_HZ;
+    private IioRange mBandwidthRange = DEFAULT_BANDWIDTH_RANGE;
+    private long mBandwidth; //0 = follow the sample rate
+    private boolean mQuadratureTracking = true;
+    private boolean mRfDcTracking = true;
+    private boolean mBasebandDcTracking = true;
+    private List<String> mRfPorts = List.of();
+    private String mRfPort;
+    private long mReferenceNominal = NOMINAL_REFERENCE_HZ;
+    private IioRange mReferenceRange;
+    private double mReferencePpm;
+    private int mBufferSampleCount = BUFFER_SIZE_DEFAULT;
+    private int mKernelBufferCount = KERNEL_BUFFER_COUNT_DEFAULT;
     private volatile float mSamplesPerMillisecond = 0.0f;
     private volatile boolean mStreaming;
     private IioBuffer mBuffer;
     private Thread mStreamThread;
+    private volatile PlutoPort2TunerController mPort2;
+    private final PlutoStreamMonitor mStreamMonitor;
 
     /**
      * Constructs an instance
@@ -139,6 +180,7 @@ public class PlutoTunerController extends TunerController
         super(tunerErrorListener);
         mBus = bus;
         mPortAddress = portAddress;
+        mStreamMonitor = new PlutoStreamMonitor("PlutoSDR USB Bus:" + bus + " Port:" + portAddress);
         setMinimumFrequency(MINIMUM_TUNABLE_FREQUENCY_HZ);
         setMaximumFrequency(MAXIMUM_TUNABLE_FREQUENCY_HZ);
         setMiddleUnusableHalfBandwidth(0);
@@ -154,7 +196,12 @@ public class PlutoTunerController extends TunerController
     @Override
     public int getBufferSampleCount()
     {
-        return BUFFER_SAMPLE_COUNT;
+        return mBufferSampleCount;
+    }
+
+    double getUsableBandwidthPercent()
+    {
+        return USABLE_BANDWIDTH_PERCENT;
     }
 
     @Override
@@ -170,19 +217,30 @@ public class PlutoTunerController extends TunerController
             mContext = mLibIio.open(info.uri());
             mContext.setTimeout(CONTEXT_TIMEOUT_MILLISECONDS);
 
-            IioDevice phy = mContext.device(PHY_DEVICE);
-            mLocalOscillator = phy.channel(LO_CHANNEL, true);
-            mReceiver = phy.channel(RX_CHANNEL, false);
+            mPhy = mContext.device(PHY_DEVICE);
+            mLocalOscillator = mPhy.channel(LO_CHANNEL, true);
+            mReceivers[0] = mPhy.channel(PHY_RX_CHANNELS[0], false);
             mReceiveDevice = mContext.device(RX_DEVICE);
-            mInphase = mReceiveDevice.channel(I_CHANNEL, false);
-            mQuadrature = mReceiveDevice.channel(Q_CHANNEL, false);
+            mStreamChannels[0] = mReceiveDevice.channel(STREAM_CHANNELS[0], false);
+            mStreamChannels[1] = mReceiveDevice.channel(STREAM_CHANNELS[1], false);
+
+            mSecondReceiver = mPhy.hasChannel(PHY_RX_CHANNELS[1], false) &&
+                    mReceiveDevice.hasChannel(STREAM_CHANNELS[2], false) &&
+                    mReceiveDevice.hasChannel(STREAM_CHANNELS[3], false);
+
+            if(mSecondReceiver)
+            {
+                mReceivers[1] = mPhy.channel(PHY_RX_CHANNELS[1], false);
+                mStreamChannels[2] = mReceiveDevice.channel(STREAM_CHANNELS[2], false);
+                mStreamChannels[3] = mReceiveDevice.channel(STREAM_CHANNELS[3], false);
+            }
 
             String serial = firstNonBlank(mContext.attribute("hw_serial"), usbSerial, info.serial(), info.uri());
             mDeviceInfo = new PlutoDeviceInformation(serial,
                     firstNonBlank(mContext.attribute("hw_model"), "PlutoSDR"),
                     firstNonBlank(mContext.attribute(PHY_DEVICE + ",model"), "ad9363a"),
                     firstNonBlank(mContext.attribute("fw_version"), "unknown"),
-                    info.uri(), mLibIio.version());
+                    info.uri(), mLibIio.version(), mSecondReceiver);
 
             IioRange frequencies = IioRange.parse(readOptional(mLocalOscillator, ATTRIBUTE_FREQUENCY_AVAILABLE),
                     DEFAULT_FREQUENCY_RANGE);
@@ -190,7 +248,7 @@ public class PlutoTunerController extends TunerController
             mMaximumTunableFrequency = frequencies.maximum();
             setFrequencyExtents(mMinimumTunableFrequency, mMaximumTunableFrequency);
 
-            IioRange rates = IioRange.parse(readOptional(mReceiver, ATTRIBUTE_SAMPLE_RATE_AVAILABLE),
+            IioRange rates = IioRange.parse(readOptional(mReceivers[0], ATTRIBUTE_SAMPLE_RATE_AVAILABLE),
                     DEFAULT_SAMPLE_RATE_RANGE);
             mSampleRates = PlutoSampleRate.getRates(rates.minimum(), rates.maximum());
 
@@ -200,19 +258,32 @@ public class PlutoTunerController extends TunerController
                         rates.maximum() + "] doesn't include any usable rates");
             }
 
-            mGainModes = PlutoGainMode.parseAvailable(readOptional(mReceiver, ATTRIBUTE_GAIN_MODE_AVAILABLE));
+            mBandwidthRange = IioRange.parse(readOptional(mReceivers[0], ATTRIBUTE_BANDWIDTH_AVAILABLE),
+                    DEFAULT_BANDWIDTH_RANGE);
+            mGainModes = PlutoGainMode.parseAvailable(readOptional(mReceivers[0], ATTRIBUTE_GAIN_MODE_AVAILABLE));
+            mRfPorts = parseList(readOptional(mReceivers[0], ATTRIBUTE_RF_PORT_AVAILABLE));
+            mRfPort = readOptional(mReceivers[0], ATTRIBUTE_RF_PORT);
+            readReference();
+
             mSampleRate = null;
-            mGainMode = null;
+            mGainMode[0] = null;
+            mGainMode[1] = null;
+            mPortMode = PlutoPortMode.DEFAULT;
 
             setSampleRate(PlutoSampleRate.getClosest(mSampleRates, PlutoSampleRate.DEFAULT.getRate()));
             setFrequency(getDefaultFrequency(mMinimumTunableFrequency, mMaximumTunableFrequency));
-            setGain(GAIN_DEFAULT);
-            setGainMode(getDefaultGainMode(mGainModes));
+
+            for(int receiver = 0; receiver < getReceiverCount(); receiver++)
+            {
+                setGain(receiver, GAIN_DEFAULT);
+                setGainMode(receiver, getDefaultGainMode(mGainModes));
+            }
 
             mLog.info("PlutoSDR [" + mDeviceInfo.model() + "] serial [" + mDeviceInfo.serial() + "] firmware [" +
                     mDeviceInfo.firmware() + "] started on [" + mDeviceInfo.uri() + "] - libiio " +
                     mDeviceInfo.library() + " - tunable range [" + mMinimumTunableFrequency + " - " +
-                    mMaximumTunableFrequency + "] Hz");
+                    mMaximumTunableFrequency + "] Hz - " + (mSecondReceiver ? "two receivers" :
+                    "one receiver (not in 2r2t mode)"));
         }
         catch(IioException | RuntimeException | LinkageError e)
         {
@@ -239,6 +310,7 @@ public class PlutoTunerController extends TunerController
         {
             stopStream();
             closeContext();
+            mPort2 = null;
         }
         finally
         {
@@ -255,11 +327,11 @@ public class PlutoTunerController extends TunerController
     {
         IioContext context = mContext;
         mContext = null;
+        mPhy = null;
         mLocalOscillator = null;
-        mReceiver = null;
         mReceiveDevice = null;
-        mInphase = null;
-        mQuadrature = null;
+        Arrays.fill(mReceivers, null);
+        Arrays.fill(mStreamChannels, null);
 
         if(context != null)
         {
@@ -387,6 +459,19 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
+     * Splits an IIO list attribute value, such as "A_BALANCED B_BALANCED C_BALANCED".
+     */
+    static List<String> parseList(String value)
+    {
+        if(value == null || value.isBlank())
+        {
+            return List.of();
+        }
+
+        return List.of(value.trim().split("\\s+"));
+    }
+
+    /**
      * First value that isn't null or blank, or null.
      */
     private static String firstNonBlank(String... values)
@@ -420,6 +505,70 @@ public class PlutoTunerController extends TunerController
         }
     }
 
+    /**
+     * Reads the reference clock (xo_correction) range.  The nominal reference is 40 MHz on every Pluto; a board whose
+     * reference reads far from that is taken at its reported value.
+     */
+    private void readReference()
+    {
+        mReferenceRange = null;
+        mReferenceNominal = NOMINAL_REFERENCE_HZ;
+        mReferencePpm = 0;
+
+        try
+        {
+            long current = mPhy.readLong(ATTRIBUTE_REFERENCE);
+
+            try
+            {
+                mReferenceRange = IioRange.parse(mPhy.read(ATTRIBUTE_REFERENCE_AVAILABLE), null);
+            }
+            catch(IioException e)
+            {
+                mLog.debug("PlutoSDR doesn't report its reference clock range - " + e.getMessage());
+            }
+
+            if(Math.abs(current - NOMINAL_REFERENCE_HZ) > NOMINAL_REFERENCE_HZ * REFERENCE_PPM_LIMIT / 1e6)
+            {
+                mReferenceNominal = current;
+            }
+            else
+            {
+                mReferencePpm = getReferencePpm(current, mReferenceNominal);
+            }
+
+            if(mReferenceRange == null)
+            {
+                long span = (long)(mReferenceNominal * REFERENCE_PPM_LIMIT / 1e6);
+                mReferenceRange = new IioRange(mReferenceNominal - span, 1, mReferenceNominal + span);
+            }
+        }
+        catch(IioException e)
+        {
+            mLog.debug("PlutoSDR reference clock correction isn't available - " + e.getMessage());
+        }
+    }
+
+    /**
+     * Reference clock frequency for a correction.
+     * @param ppm correction, positive when the crystal runs fast
+     * @param nominal reference frequency in Hertz
+     */
+    static long getReferenceFrequency(double ppm, long nominal)
+    {
+        return Math.round(nominal * (1.0 + ppm / 1e6));
+    }
+
+    /**
+     * Correction for a reference clock frequency.
+     */
+    static double getReferencePpm(long reference, long nominal)
+    {
+        return Math.round((reference / (double)nominal - 1.0) * 1e6 * 100.0) / 100.0;
+    }
+
+    // ---------------------------------------------------------------------------------------------------- configuration
+
     @Override
     public void apply(TunerConfiguration tunerConfiguration) throws SourceException
     {
@@ -438,22 +587,94 @@ public class PlutoTunerController extends TunerController
             config.setFrequency(getDefaultFrequency(mMinimumTunableFrequency, mMaximumTunableFrequency));
         }
 
+        PlutoPortMode portMode = config.getPortMode() != null ? config.getPortMode() : PlutoPortMode.DEFAULT;
+
+        if(portMode.usesRx2() && !mSecondReceiver)
+        {
+            mLog.warn("PlutoSDR [" + getSerial() + "] isn't in two-receiver (2r2t) mode - using port 1 instead of [" +
+                    portMode + "]");
+            portMode = PlutoPortMode.RX1;
+        }
+
+        setPortMode(portMode);
+        config.setPortMode(portMode);
+
+        setBufferSampleCount(BUFFER_SIZES.contains(config.getBufferSampleCount()) ? config.getBufferSampleCount() :
+                BUFFER_SIZE_DEFAULT);
+        config.setBufferSampleCount(mBufferSampleCount);
+        setKernelBufferCount(KERNEL_BUFFER_COUNTS.contains(config.getKernelBufferCount()) ?
+                config.getKernelBufferCount() : KERNEL_BUFFER_COUNT_DEFAULT);
+        config.setKernelBufferCount(mKernelBufferCount);
+
         PlutoSampleRate rate = PlutoSampleRate.getClosest(mSampleRates, config.getSampleRate());
         setSampleRate(rate);
         config.setSampleRate(rate.getRate());
 
+        long bandwidth = config.getRfBandwidth() > 0 ? Math.clamp(config.getRfBandwidth(), mBandwidthRange.minimum(),
+                mBandwidthRange.maximum()) : 0;
+        setRfBandwidth(bandwidth);
+        config.setRfBandwidth(bandwidth);
+
+        if(isReferenceCorrectionAvailable())
+        {
+            double ppm = Math.clamp(config.getReferencePpm(), -REFERENCE_PPM_LIMIT, REFERENCE_PPM_LIMIT);
+            setReferencePpm(ppm);
+            config.setReferencePpm(mReferencePpm);
+        }
+
         //Invoke super for frequency, frequency correction and autoPPM
         super.apply(config);
 
-        int gain = Math.clamp(config.getGain(), GAIN_MINIMUM, GAIN_MAXIMUM);
-        setGain(gain);
-        config.setGain(gain);
+        applyOptional("quadrature tracking", () -> setQuadratureTracking(config.isQuadratureTracking()));
+        applyOptional("RF DC offset tracking", () -> setRfDcTracking(config.isRfDcTracking()));
+        applyOptional("baseband DC offset tracking", () -> setBasebandDcTracking(config.isBasebandDcTracking()));
 
-        PlutoGainMode mode = mGainModes.contains(config.getGainMode()) ? config.getGainMode() :
-                getDefaultGainMode(mGainModes);
-        setGainMode(mode);
-        config.setGainMode(mode);
+        if(config.getRfPort() != null && mRfPorts.contains(config.getRfPort()))
+        {
+            applyOptional("RF port", () -> setRfPort(config.getRfPort()));
+        }
+
+        for(int receiver = 0; receiver < getReceiverCount(); receiver++)
+        {
+            int gain = Math.clamp(config.getGain(receiver), GAIN_MINIMUM, GAIN_MAXIMUM);
+            setGain(receiver, gain);
+            config.setGain(receiver, gain);
+
+            PlutoGainMode mode = mGainModes.contains(config.getGainMode(receiver)) ? config.getGainMode(receiver) :
+                    getDefaultGainMode(mGainModes);
+            setGainMode(receiver, mode);
+            config.setGainMode(receiver, mode);
+        }
     }
+
+    @FunctionalInterface
+    private interface Setting
+    {
+        void apply() throws SourceException;
+    }
+
+    /**
+     * Applies a setting that some firmware doesn't support, logging instead of failing the tuner.
+     */
+    private void applyOptional(String description, Setting setting)
+    {
+        try
+        {
+            setting.apply();
+        }
+        catch(SourceException e)
+        {
+            mLog.warn("PlutoSDR [" + getSerial() + "] - couldn't apply the " + description + " setting - " +
+                    e.getMessage());
+        }
+    }
+
+    private String getSerial()
+    {
+        return mDeviceInfo != null ? mDeviceInfo.serial() : mBus + ":" + mPortAddress;
+    }
+
+    // ---------------------------------------------------------------------------------------------------- frequency
 
     @Override
     public long getTunedFrequency() throws SourceException
@@ -483,6 +704,241 @@ public class PlutoTunerController extends TunerController
         }
     }
 
+    /**
+     * Sets the shared center frequency.  Port 2, when it's in use, follows.
+     * @throws SourceException if port 2 has channels that the new frequency would move
+     */
+    @Override
+    public void setFrequency(long frequency) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            PlutoPort2TunerController port2 = mPort2;
+
+            if(port2 != null && port2.isLockedSampleRate() && frequency != getFrequency())
+            {
+                throw new SourceException("Can't retune the PlutoSDR: port 2 has active channels, and both ports " +
+                        "share one frequency");
+            }
+
+            super.setFrequency(frequency);
+            syncPort2();
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * Moves the shared center frequency for port 2.
+     * @throws SourceException if port 1 has channels that the new frequency would move
+     */
+    void setFrequencyForPort2(long frequency) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            if(isLockedSampleRate() && frequency != getFrequency())
+            {
+                throw new SourceException("Can't retune the PlutoSDR: port 1 has active channels, and both ports " +
+                        "share one frequency");
+            }
+
+            super.setFrequency(frequency);
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    @Override
+    public void setFrequencyCorrection(double correction) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            super.setFrequencyCorrection(correction);
+            syncPort2();
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * Brings port 2's frequency, correction and sample rate in line with this controller.  Called with the lock held.
+     */
+    private void syncPort2()
+    {
+        PlutoPort2TunerController port2 = mPort2;
+
+        if(port2 != null)
+        {
+            port2.sync(getFrequency(), getFrequencyCorrection(), getCurrentSampleRate());
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------- port 2
+
+    /**
+     * Attaches the port 2 tuner, in {@link PlutoPortMode#BOTH} mode.
+     * @throws SourceException if the tuner isn't started or isn't using both ports
+     */
+    void attachPort2(PlutoPort2TunerController port2) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mContext == null)
+            {
+                throw new SourceException("PlutoSDR port 1 isn't running");
+            }
+
+            if(mPortMode != PlutoPortMode.BOTH)
+            {
+                throw new SourceException("PlutoSDR isn't set to use both ports");
+            }
+
+            mPort2 = port2;
+            port2.setFrequencyExtents(mMinimumTunableFrequency, mMaximumTunableFrequency);
+            syncPort2();
+            updateStreaming();
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * Detaches the port 2 tuner.
+     */
+    void detachPort2(PlutoPort2TunerController port2)
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mPort2 == port2)
+            {
+                mPort2 = null;
+                updateStreaming();
+            }
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------- port mode
+
+    /**
+     * Indicates if the Pluto has a second receiver (two-receiver/2r2t mode, or an AD9361 board).
+     */
+    public boolean hasSecondReceiver()
+    {
+        return mSecondReceiver;
+    }
+
+    /**
+     * Port modes that this Pluto supports.
+     */
+    public List<PlutoPortMode> getPortModes()
+    {
+        return mSecondReceiver ? List.of(PlutoPortMode.values()) : List.of(PlutoPortMode.RX1);
+    }
+
+    public PlutoPortMode getPortMode()
+    {
+        return mPortMode;
+    }
+
+    /**
+     * Sets the receive ports.  A running stream restarts with the new ports.  The port 2 tuner of
+     * {@link PlutoPortMode#BOTH} is added and removed by the tuner manager when the tuner is enabled, so a change into
+     * or out of BOTH is made by saving the configuration and restarting the tuner.
+     * @throws SourceException if the Pluto doesn't have the second receiver, or channels are active
+     */
+    public void setPortMode(PlutoPortMode mode) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mode == mPortMode)
+            {
+                return;
+            }
+
+            if(mode.usesRx2() && !mSecondReceiver)
+            {
+                throw new SourceException("This PlutoSDR has one receiver - set it to two-receiver (2r2t) mode to " +
+                        "use port 2");
+            }
+
+            if(isLockedSampleRate())
+            {
+                throw new SourceException("Can't change PlutoSDR ports while channels are active");
+            }
+
+            boolean streaming = mStreaming;
+
+            if(streaming)
+            {
+                stopStream();
+            }
+
+            mPortMode = mode;
+
+            if(mode != PlutoPortMode.BOTH)
+            {
+                mPort2 = null;
+            }
+
+            //Gain settings of a receiver that wasn't in use
+            for(int receiver = 0; receiver < getReceiverCount(); receiver++)
+            {
+                if(mGainMode[receiver] == null && !mGainModes.isEmpty())
+                {
+                    setGainMode(receiver, getDefaultGainMode(mGainModes));
+                }
+            }
+
+            if(streaming)
+            {
+                updateStreaming();
+            }
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    private int getReceiverCount()
+    {
+        return mSecondReceiver ? 2 : 1;
+    }
+
+    /**
+     * Receiver (0 = RX1, 1 = RX2) of this tuner: port 1, or port 2 in RX2-only mode.
+     */
+    public int getPrimaryReceiver()
+    {
+        return mPortMode.getPrimaryReceiver();
+    }
+
+    // ---------------------------------------------------------------------------------------------------- sample rate
+
     @Override
     public double getCurrentSampleRate()
     {
@@ -506,8 +962,8 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Sets the sample rate and the matching analog filter bandwidth.  The AD9363 changes its rate without restarting
-     * the sample stream.
+     * Sets the sample rate of both ports, and the analog filter bandwidth when it follows the sample rate.  The AD9363
+     * changes its rate without restarting the sample stream.
      * @param rate to set
      * @throws SourceException if the sample rate is locked or can't be set
      */
@@ -517,17 +973,18 @@ public class PlutoTunerController extends TunerController
 
         try
         {
-            if(rate != mSampleRate && mReceiver != null)
+            if(rate != mSampleRate && mReceivers[0] != null)
             {
-                if(isLockedSampleRate())
+                PlutoPort2TunerController port2 = mPort2;
+
+                if(isLockedSampleRate() || (port2 != null && port2.isLockedSampleRate()))
                 {
                     throw new SourceException("Can't change PlutoSDR sample rate while channels are allocated");
                 }
 
                 try
                 {
-                    mReceiver.writeLong(ATTRIBUTE_SAMPLE_RATE, rate.getRate());
-                    mReceiver.writeLong(ATTRIBUTE_BANDWIDTH, rate.getRate());
+                    mReceivers[0].writeLong(ATTRIBUTE_SAMPLE_RATE, rate.getRate());
                 }
                 catch(IioException e)
                 {
@@ -537,6 +994,9 @@ public class PlutoTunerController extends TunerController
                 mSampleRate = rate;
                 mSamplesPerMillisecond = rate.getRate() / 1000.0f;
                 mFrequencyController.setSampleRate(rate.getRate());
+                mStreamMonitor.setExpectedSampleRate(rate.getRate());
+                writeBandwidth();
+                syncPort2();
             }
         }
         finally
@@ -544,6 +1004,8 @@ public class PlutoTunerController extends TunerController
             getLock().unlock();
         }
     }
+
+    // ---------------------------------------------------------------------------------------------------- gain
 
     /**
      * Gain control modes supported by the device.
@@ -554,38 +1016,55 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Current gain control mode, or null before the tuner is started.
+     * Gain control mode of this tuner's receiver, or null before the tuner is started.
      */
     public PlutoGainMode getGainMode()
     {
-        return mGainMode;
+        return getGainMode(getPrimaryReceiver());
     }
 
     /**
-     * Sets the gain control mode.  In manual mode, the manual gain is applied.
+     * Gain control mode of a receiver (0 = RX1, 1 = RX2), or null before it's set.
+     */
+    public PlutoGainMode getGainMode(int receiver)
+    {
+        return mGainMode[receiver];
+    }
+
+    public void setGainMode(PlutoGainMode mode) throws SourceException
+    {
+        setGainMode(getPrimaryReceiver(), mode);
+    }
+
+    /**
+     * Sets the gain control mode of a receiver.  In manual mode, the receiver's manual gain is applied.
+     * @param receiver 0 for RX1, 1 for RX2
      * @param mode to set
      * @throws SourceException if the mode can't be set
      */
-    public void setGainMode(PlutoGainMode mode) throws SourceException
+    public void setGainMode(int receiver, PlutoGainMode mode) throws SourceException
     {
         getLock().lock();
 
         try
         {
-            if(mReceiver != null)
+            IioChannel channel = mReceivers[receiver];
+
+            if(channel != null)
             {
-                mReceiver.write(ATTRIBUTE_GAIN_MODE, mode.getValue());
-                mGainMode = mode;
+                channel.write(ATTRIBUTE_GAIN_MODE, mode.getValue());
+                mGainMode[receiver] = mode;
 
                 if(mode == PlutoGainMode.MANUAL)
                 {
-                    mReceiver.writeDouble(ATTRIBUTE_GAIN, mGain);
+                    channel.writeDouble(ATTRIBUTE_GAIN, mGain[receiver]);
                 }
             }
         }
         catch(IioException e)
         {
-            throw new SourceException("Can't set PlutoSDR gain mode to [" + mode + "] - " + e.getMessage(), e);
+            throw new SourceException("Can't set PlutoSDR RX" + (receiver + 1) + " gain mode to [" + mode + "] - " +
+                    e.getMessage(), e);
         }
         finally
         {
@@ -594,34 +1073,326 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Manual gain in dB.
+     * Manual gain in dB of this tuner's receiver.
      */
     public int getGain()
     {
-        return mGain;
+        return getGain(getPrimaryReceiver());
     }
 
     /**
-     * Sets the manual gain, which is applied when the gain mode is manual.  The AGC modes set the gain themselves.
+     * Manual gain in dB of a receiver.
+     */
+    public int getGain(int receiver)
+    {
+        return mGain[receiver];
+    }
+
+    public void setGain(int gain) throws SourceException
+    {
+        setGain(getPrimaryReceiver(), gain);
+    }
+
+    /**
+     * Sets a receiver's manual gain, which is applied when its gain mode is manual.  The AGC modes set the gain
+     * themselves.
+     * @param receiver 0 for RX1, 1 for RX2
      * @param gain in dB, 0 to 71
      * @throws SourceException if the gain can't be set
      */
-    public void setGain(int gain) throws SourceException
+    public void setGain(int receiver, int gain) throws SourceException
     {
         getLock().lock();
 
         try
         {
-            mGain = gain;
+            mGain[receiver] = gain;
+            IioChannel channel = mReceivers[receiver];
 
-            if(mReceiver != null && mGainMode == PlutoGainMode.MANUAL)
+            if(channel != null && mGainMode[receiver] == PlutoGainMode.MANUAL)
             {
-                mReceiver.writeDouble(ATTRIBUTE_GAIN, gain);
+                channel.writeDouble(ATTRIBUTE_GAIN, gain);
             }
         }
         catch(IioException e)
         {
-            throw new SourceException("Can't set PlutoSDR gain to [" + gain + "] - " + e.getMessage(), e);
+            throw new SourceException("Can't set PlutoSDR RX" + (receiver + 1) + " gain to [" + gain + "] - " +
+                    e.getMessage(), e);
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * Current gain of a receiver as reported by the AD9363, which the AGC modes change continuously.
+     * @return gain in dB, or NaN when it can't be read
+     */
+    public double readCurrentGain(int receiver)
+    {
+        getLock().lock();
+
+        try
+        {
+            IioChannel channel = mReceivers[receiver];
+            return channel != null ? channel.readDouble(ATTRIBUTE_GAIN) : Double.NaN;
+        }
+        catch(IioException e)
+        {
+            return Double.NaN;
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------- advanced
+
+    /**
+     * Range of the analog filter bandwidth
+     */
+    public IioRange getRfBandwidthRange()
+    {
+        return mBandwidthRange;
+    }
+
+    /**
+     * Analog low-pass filter bandwidth in Hertz, or 0 when it follows the sample rate.
+     */
+    public long getRfBandwidth()
+    {
+        return mBandwidth;
+    }
+
+    /**
+     * Sets the analog low-pass filter bandwidth of both receivers.
+     * @param bandwidth in Hertz, or 0 to follow the sample rate
+     */
+    public void setRfBandwidth(long bandwidth) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            mBandwidth = bandwidth;
+            writeBandwidth();
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    private void writeBandwidth() throws SourceException
+    {
+        long bandwidth = mBandwidth > 0 ? mBandwidth : (mSampleRate != null ? mSampleRate.getRate() : 0);
+
+        if(bandwidth > 0 && mReceivers[0] != null)
+        {
+            bandwidth = Math.clamp(bandwidth, mBandwidthRange.minimum(), mBandwidthRange.maximum());
+
+            try
+            {
+                mReceivers[0].writeLong(ATTRIBUTE_BANDWIDTH, bandwidth);
+            }
+            catch(IioException e)
+            {
+                throw new SourceException("Can't set PlutoSDR RF bandwidth to [" + bandwidth + "] - " +
+                        e.getMessage(), e);
+            }
+        }
+    }
+
+    public boolean isQuadratureTracking()
+    {
+        return mQuadratureTracking;
+    }
+
+    /**
+     * Turns the AD9363's IQ imbalance (quadrature) tracking on or off.
+     */
+    public void setQuadratureTracking(boolean enabled) throws SourceException
+    {
+        writeFlag(ATTRIBUTE_QUADRATURE_TRACKING, enabled, "quadrature tracking");
+        mQuadratureTracking = enabled;
+    }
+
+    public boolean isRfDcTracking()
+    {
+        return mRfDcTracking;
+    }
+
+    /**
+     * Turns the AD9363's RF DC offset tracking on or off.
+     */
+    public void setRfDcTracking(boolean enabled) throws SourceException
+    {
+        writeFlag(ATTRIBUTE_RF_DC_TRACKING, enabled, "RF DC offset tracking");
+        mRfDcTracking = enabled;
+    }
+
+    public boolean isBasebandDcTracking()
+    {
+        return mBasebandDcTracking;
+    }
+
+    /**
+     * Turns the AD9363's baseband DC offset tracking on or off.
+     */
+    public void setBasebandDcTracking(boolean enabled) throws SourceException
+    {
+        writeFlag(ATTRIBUTE_BB_DC_TRACKING, enabled, "baseband DC offset tracking");
+        mBasebandDcTracking = enabled;
+    }
+
+    private void writeFlag(String attribute, boolean enabled, String description) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mReceivers[0] != null)
+            {
+                mReceivers[0].write(attribute, enabled ? "1" : "0");
+            }
+        }
+        catch(IioException e)
+        {
+            throw new SourceException("Can't set PlutoSDR " + description + " - " + e.getMessage(), e);
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * RF input ports of the AD9363 receivers, such as A_BALANCED.  The Pluto's receive connectors are wired to port A.
+     */
+    public List<String> getRfPorts()
+    {
+        return mRfPorts;
+    }
+
+    public String getRfPort()
+    {
+        return mRfPort;
+    }
+
+    /**
+     * Selects the AD9363 RF input port of the receivers.
+     */
+    public void setRfPort(String port) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mReceivers[0] != null)
+            {
+                mReceivers[0].write(ATTRIBUTE_RF_PORT, port);
+                mRfPort = port;
+            }
+        }
+        catch(IioException e)
+        {
+            throw new SourceException("Can't select PlutoSDR RF port [" + port + "] - " + e.getMessage(), e);
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    /**
+     * Indicates if the reference clock (crystal) correction is available
+     */
+    public boolean isReferenceCorrectionAvailable()
+    {
+        return mReferenceRange != null;
+    }
+
+    /**
+     * Reference clock correction in PPM.
+     */
+    public double getReferencePpm()
+    {
+        return mReferencePpm;
+    }
+
+    /**
+     * Corrects the Pluto's reference clock (crystal) frequency.  Unlike the PPM setting that all tuners have, which
+     * moves the tuned frequency, this corrects the AD9363 itself, so the sample rate is corrected as well.  Use one or
+     * the other.
+     * @param ppm correction, positive when the crystal runs fast
+     */
+    public void setReferencePpm(double ppm) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            if(mPhy != null && mReferenceRange != null)
+            {
+                long reference = Math.clamp(getReferenceFrequency(ppm, mReferenceNominal), mReferenceRange.minimum(),
+                        mReferenceRange.maximum());
+                mPhy.writeLong(ATTRIBUTE_REFERENCE, reference);
+                mReferencePpm = getReferencePpm(reference, mReferenceNominal);
+            }
+        }
+        catch(IioException e)
+        {
+            throw new SourceException("Can't set PlutoSDR reference clock correction - " + e.getMessage(), e);
+        }
+        finally
+        {
+            getLock().unlock();
+        }
+    }
+
+    public int getKernelBufferCount()
+    {
+        return mKernelBufferCount;
+    }
+
+    /**
+     * Sets the number of buffers that the Pluto queues for the USB link.  More buffers ride out longer pauses of the
+     * computer.  A running stream restarts.
+     */
+    public void setKernelBufferCount(int count) throws SourceException
+    {
+        restartStreamFor(() -> mKernelBufferCount = count);
+    }
+
+    /**
+     * Sets the complex samples per receiver in each USB buffer.  A running stream restarts.
+     */
+    public void setBufferSampleCount(int samples) throws SourceException
+    {
+        restartStreamFor(() -> mBufferSampleCount = samples);
+    }
+
+    private void restartStreamFor(Runnable change) throws SourceException
+    {
+        getLock().lock();
+
+        try
+        {
+            boolean streaming = mStreaming;
+
+            if(streaming)
+            {
+                stopStream();
+            }
+
+            change.run();
+
+            if(streaming)
+            {
+                updateStreaming();
+            }
         }
         finally
         {
@@ -654,6 +1425,16 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
+     * Current sample stream measurements.
+     */
+    public PlutoStreamStatistics getStreamStatistics()
+    {
+        return mStreamMonitor.getStatistics();
+    }
+
+    // ---------------------------------------------------------------------------------------------------- streaming
+
+    /**
      * Adds the IQ buffer listener and automatically starts streaming, if not already started.
      */
     @Override
@@ -666,16 +1447,8 @@ public class PlutoTunerController extends TunerController
             if(mContext != null)
             {
                 super.addBufferListener(listener);
-
-                if(!mStreaming)
-                {
-                    startStream();
-                }
+                updateStreaming();
             }
-        }
-        catch(SourceException se)
-        {
-            mLog.error("Error starting streaming on PlutoSDR tuner", se);
         }
         finally
         {
@@ -684,7 +1457,7 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Removes the IQ buffer listener and stops streaming if there are no more listeners.
+     * Removes the IQ buffer listener and stops streaming if neither port has listeners.
      */
     @Override
     public void removeBufferListener(Listener<INativeBuffer> listener)
@@ -694,11 +1467,7 @@ public class PlutoTunerController extends TunerController
         try
         {
             super.removeBufferListener(listener);
-
-            if(!hasBufferListeners())
-            {
-                stopStream();
-            }
+            updateStreaming();
         }
         finally
         {
@@ -707,33 +1476,102 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Enables the I and Q channels, creates the sample buffer and starts the stream thread.  Called with the lock held.
+     * Starts or stops the stream to match the listeners of both ports.  Called with the lock held.
+     */
+    void updateStreaming()
+    {
+        PlutoPort2TunerController port2 = mPort2;
+        boolean wanted = mContext != null && (hasBufferListeners() ||
+                (mPortMode == PlutoPortMode.BOTH && port2 != null && port2.hasBufferListeners()));
+
+        if(wanted && !mStreaming)
+        {
+            try
+            {
+                startStream();
+            }
+            catch(SourceException se)
+            {
+                mLog.error("Error starting streaming on PlutoSDR tuner", se);
+            }
+        }
+        else if(!wanted && mStreaming)
+        {
+            stopStream();
+        }
+    }
+
+    /**
+     * Stream channels (cf-ad9361-lpc voltage0..3) for the port mode.
+     */
+    static int[] getStreamChannelIndexes(PlutoPortMode mode)
+    {
+        return switch(mode)
+        {
+            case RX1 -> new int[]{0, 1};
+            case RX2 -> new int[]{2, 3};
+            case BOTH -> new int[]{0, 1, 2, 3};
+        };
+    }
+
+    /**
+     * Enables the channels for the port mode, creates the sample buffer and starts the stream thread.  Called with the
+     * lock held.
      */
     private void startStream() throws SourceException
     {
         IioBuffer buffer = null;
+        PlutoPortMode mode = mPortMode;
+        int[] channels = getStreamChannelIndexes(mode);
 
         try
         {
-            mInphase.enable();
-            mQuadrature.enable();
+            boolean[] wanted = new boolean[mStreamChannels.length];
+
+            for(int index : channels)
+            {
+                wanted[index] = true;
+            }
+
+            for(int index = 0; index < mStreamChannels.length; index++)
+            {
+                IioChannel channel = mStreamChannels[index];
+
+                if(channel == null)
+                {
+                    if(wanted[index])
+                    {
+                        throw new SourceException("PlutoSDR doesn't have receive channel [" + STREAM_CHANNELS[index] +
+                                "]");
+                    }
+                }
+                else if(wanted[index])
+                {
+                    channel.enable();
+                }
+                else
+                {
+                    channel.disable();
+                }
+            }
 
             try
             {
-                mReceiveDevice.setKernelBuffersCount(KERNEL_BUFFER_COUNT);
+                mReceiveDevice.setKernelBuffersCount(mKernelBufferCount);
             }
             catch(IioException e)
             {
                 mLog.debug("Can't set PlutoSDR kernel buffer count - " + e.getMessage());
             }
 
-            buffer = mReceiveDevice.createBuffer(BUFFER_SAMPLE_COUNT);
+            buffer = mReceiveDevice.createBuffer(mBufferSampleCount);
             long step = buffer.step();
+            long expectedStep = (long)channels.length * BYTES_PER_VALUE;
 
-            if(step != SAMPLE_STEP_BYTES)
+            if(step != expectedStep)
             {
                 throw new SourceException("PlutoSDR sample buffer has an unexpected format - [" + step +
-                        "] bytes per sample instead of " + SAMPLE_STEP_BYTES);
+                        "] bytes per sample instead of " + expectedStep);
             }
         }
         catch(IioException | RuntimeException | SourceException e)
@@ -753,14 +1591,36 @@ public class PlutoTunerController extends TunerController
             throw new SourceException("Can't start PlutoSDR sample stream - " + e.getMessage(), e);
         }
 
+        boolean overflowDetection = clearOverflow();
+        mStreamMonitor.start(mode.getReceiverCount(), getCurrentSampleRate(), overflowDetection);
+
         IioBuffer streamBuffer = buffer;
         mBuffer = streamBuffer;
         mStreaming = true;
-        mStreamThread = new Thread(() -> stream(streamBuffer), "sdrtrunk PlutoSDR " +
-                (mDeviceInfo != null ? mDeviceInfo.serial() : ""));
+        mStreamThread = new Thread(() -> stream(streamBuffer, mode, overflowDetection), "sdrtrunk PlutoSDR " +
+                getSerial());
         mStreamThread.setDaemon(true);
         mStreamThread.setPriority(Thread.MAX_PRIORITY);
         mStreamThread.start();
+    }
+
+    /**
+     * Clears the DMA overflow flag.
+     * @return true if the flag can be read, so overflows can be detected
+     */
+    private boolean clearOverflow()
+    {
+        try
+        {
+            mReceiveDevice.writeRegister(DMA_STATUS_REGISTER, DMA_OVERFLOW);
+            mReceiveDevice.readRegister(DMA_STATUS_REGISTER);
+            return true;
+        }
+        catch(IioException | RuntimeException e)
+        {
+            mLog.info("PlutoSDR overflow detection isn't available - " + e.getMessage());
+            return false;
+        }
     }
 
     /**
@@ -773,6 +1633,7 @@ public class PlutoTunerController extends TunerController
         mStreaming = false;
         mStreamThread = null;
         mBuffer = null;
+        mStreamMonitor.stop();
 
         if(buffer != null)
         {
@@ -808,20 +1669,18 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Disables the I and Q channels, ignoring errors.
+     * Disables the stream channels, ignoring errors.
      */
     private void disableChannels()
     {
         try
         {
-            if(mInphase != null)
+            for(IioChannel channel : mStreamChannels)
             {
-                mInphase.disable();
-            }
-
-            if(mQuadrature != null)
-            {
-                mQuadrature.disable();
+                if(channel != null)
+                {
+                    channel.disable();
+                }
             }
         }
         catch(RuntimeException e)
@@ -831,14 +1690,19 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Receives samples on the stream thread and dispatches them to the buffer listeners until the stream is stopped or
-     * fails.  A failure, such as when the device is unplugged, is reported as a tuner error.
+     * Receives samples on the stream thread and dispatches them to the buffer listeners of the ports until the stream is
+     * stopped or fails.  A failure, such as when the device is unplugged, is reported as a tuner error.
      * @param buffer to refill
+     * @param mode of the stream
+     * @param overflowDetection true when the DMA overflow flag can be read
      */
-    private void stream(IioBuffer buffer)
+    private void stream(IioBuffer buffer, PlutoPortMode mode, boolean overflowDetection)
     {
-        short[] samples = new short[BUFFER_SAMPLE_COUNT * 2];
+        int valuesPerSample = mode.getReceiverCount() * 2;
+        short[] samples = new short[mBufferSampleCount * valuesPerSample];
         String failure = null;
+        long nextOverflowCheck = System.nanoTime() + OVERFLOW_CHECK_INTERVAL_NANOSECONDS;
+        boolean checkOverflow = overflowDetection;
 
         while(mStreaming)
         {
@@ -848,14 +1712,43 @@ public class PlutoTunerController extends TunerController
 
                 if(count > 0)
                 {
-                    broadcast(new FloatNativeBuffer(scale(samples, count), System.currentTimeMillis(),
-                            mSamplesPerMillisecond));
+                    long timestamp = System.currentTimeMillis();
+                    float samplesPerMillisecond = mSamplesPerMillisecond;
+                    mStreamMonitor.buffer((long)count * BYTES_PER_VALUE, count / valuesPerSample);
+
+                    if(mode == PlutoPortMode.BOTH)
+                    {
+                        float[][] ports = deinterleave(samples, count);
+                        broadcast(new FloatNativeBuffer(ports[0], timestamp, samplesPerMillisecond));
+                        PlutoPort2TunerController port2 = mPort2;
+
+                        if(port2 != null)
+                        {
+                            port2.dispatch(new FloatNativeBuffer(ports[1], timestamp, samplesPerMillisecond));
+                        }
+                    }
+                    else
+                    {
+                        broadcast(new FloatNativeBuffer(scale(samples, count), timestamp, samplesPerMillisecond));
+                    }
+                }
+
+                if(checkOverflow && System.nanoTime() >= nextOverflowCheck)
+                {
+                    nextOverflowCheck = System.nanoTime() + OVERFLOW_CHECK_INTERVAL_NANOSECONDS;
+                    checkOverflow = checkOverflow();
                 }
             }
             catch(IioException e)
             {
                 if(mStreaming)
                 {
+                    //ETIMEDOUT: 110 on linux, 138 on windows, 60 on macOS
+                    if(e.code() == 110 || e.code() == 138 || e.code() == 60)
+                    {
+                        mStreamMonitor.timeout();
+                    }
+
                     failure = e.getMessage();
                 }
 
@@ -877,6 +1770,32 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
+     * Reads and clears the DMA overflow flag on the stream thread.
+     * @return false when the flag can no longer be read
+     */
+    private boolean checkOverflow()
+    {
+        try
+        {
+            int status = mReceiveDevice.readRegister(DMA_STATUS_REGISTER);
+
+            if((status & DMA_OVERFLOW) != 0)
+            {
+                mStreamMonitor.overflow();
+                mReceiveDevice.writeRegister(DMA_STATUS_REGISTER, DMA_OVERFLOW);
+            }
+
+            return true;
+        }
+        catch(IioException | RuntimeException e)
+        {
+            mLog.info("PlutoSDR overflow detection stopped - " + e.getMessage());
+            mStreamMonitor.setOverflowDetection(false);
+            return false;
+        }
+    }
+
+    /**
      * Scales 12-bit samples to the range -1 to 1.
      * @param samples interleaved complex samples
      * @param count of values to scale
@@ -894,5 +1813,31 @@ public class PlutoTunerController extends TunerController
         }
 
         return scaled;
+    }
+
+    /**
+     * Splits samples of both receivers (I1 Q1 I2 Q2 per sample) into one scaled interleaved complex buffer per
+     * receiver.
+     * @param samples from the buffer
+     * @param count of values
+     * @return scaled samples of RX1 and RX2
+     */
+    static float[][] deinterleave(short[] samples, int count)
+    {
+        int sampleCount = count / 4;
+        float[] rx1 = new float[sampleCount * 2];
+        float[] rx2 = new float[sampleCount * 2];
+
+        for(int x = 0; x < sampleCount; x++)
+        {
+            int in = x * 4;
+            int out = x * 2;
+            rx1[out] = samples[in] * SAMPLE_SCALE;
+            rx1[out + 1] = samples[in + 1] * SAMPLE_SCALE;
+            rx2[out] = samples[in + 2] * SAMPLE_SCALE;
+            rx2[out + 1] = samples[in + 3] * SAMPLE_SCALE;
+        }
+
+        return new float[][]{rx1, rx2};
     }
 }

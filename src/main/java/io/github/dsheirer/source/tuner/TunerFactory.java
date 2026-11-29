@@ -58,6 +58,9 @@ import io.github.dsheirer.source.tuner.limesdr.LimeSdrTuner;
 import io.github.dsheirer.source.tuner.limesdr.LimeSdrTunerConfiguration;
 import io.github.dsheirer.source.tuner.limesdr.LimeSdrTunerController;
 import io.github.dsheirer.source.tuner.limesdr.LimeSdrTunerEditor;
+import io.github.dsheirer.source.tuner.pluto.DiscoveredPlutoPort2Tuner;
+import io.github.dsheirer.source.tuner.pluto.PlutoPort2TunerConfiguration;
+import io.github.dsheirer.source.tuner.pluto.PlutoPort2TunerEditor;
 import io.github.dsheirer.source.tuner.pluto.PlutoTuner;
 import io.github.dsheirer.source.tuner.pluto.PlutoTunerConfiguration;
 import io.github.dsheirer.source.tuner.pluto.PlutoTunerController;
@@ -371,6 +374,8 @@ public class TunerFactory
                 return new LimeSdrTunerConfiguration(uniqueID);
             case PLUTOSDR:
                 return new PlutoTunerConfiguration(uniqueID);
+            case PLUTOSDR_RX2:
+                return new PlutoPort2TunerConfiguration(uniqueID);
             case RAFAELMICRO_R820T:
                 return new R820TTunerConfiguration(uniqueID);
             case RAFAELMICRO_R828D:
@@ -423,6 +428,10 @@ public class TunerFactory
             case LIMESDR:
                 return new LimeSdrTunerEditor(settings, tunerManager, discoveredTuner);
             case PLUTOSDR:
+                if(discoveredTuner instanceof DiscoveredPlutoPort2Tuner)
+                {
+                    return new PlutoPort2TunerEditor(settings, tunerManager, discoveredTuner);
+                }
                 return new PlutoTunerEditor(settings, tunerManager, discoveredTuner);
             case RSP:
                 if(discoveredTuner instanceof DiscoveredRspTuner discoveredRspTuner)

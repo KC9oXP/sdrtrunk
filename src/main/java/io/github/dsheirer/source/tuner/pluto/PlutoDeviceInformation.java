@@ -27,8 +27,9 @@ package io.github.dsheirer.source.tuner.pluto;
  * @param firmware version, such as v0.38
  * @param uri libiio context URI, such as usb:1.10.5
  * @param library libiio version
+ * @param secondReceiver true when the Pluto has two receivers (2r2t mode, or an AD9361 board)
  */
 public record PlutoDeviceInformation(String serial, String model, String chip, String firmware, String uri,
-                                     String library)
+                                     String library, boolean secondReceiver)
 {
 }

@@ -25,20 +25,43 @@ import io.github.dsheirer.source.tuner.manager.TunerManager;
 import io.github.dsheirer.source.tuner.ui.GainSlider;
 import io.github.dsheirer.source.tuner.ui.TunerEditor;
 import io.github.dsheirer.source.tuner.ui.TunerSection;
+import io.github.dsheirer.util.ThreadPool;
+import java.util.List;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.Label;
+import javafx.scene.control.Spinner;
+import javafx.scene.control.SpinnerValueFactory;
 import javafx.scene.control.Tooltip;
+import javafx.util.StringConverter;
 
 /**
- * PlutoSDR tuner editor
+ * PlutoSDR tuner editor: sample rate, receive ports, gain, the USB stream view and the AD9363's advanced settings.
+ * With both ports in use, this is port 1, and port 2 has its own editor ({@link PlutoPort2TunerEditor}).
  */
 public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfiguration>
 {
-    private static final String SAMPLE_RATE_TOOLTIP = "Select a sample rate for the tuner.  Rates above 6 MHz may " +
-            "drop samples, depending on the computer and USB controller.";
+    private static final String SAMPLE_RATE_TOOLTIP = "Sample rate of both ports.  Rates above 6 MHz (3 MHz with " +
+            "both ports) may drop samples, depending on the computer and USB controller: watch the USB Stream section.";
     private static final String GAIN_TOOLTIP = "Manual receive gain.  Select the Manual gain mode to use it.";
+    private static final String SINGLE_RECEIVER_NOTE = "This Pluto has one receiver.  To use port 2, set it to " +
+            "two-receiver mode once (ssh root@192.168.2.1, password analog):  fw_setenv attr_name compatible;  " +
+            "fw_setenv attr_val ad9361;  fw_setenv mode 2r2t;  reboot";
     private ComboBox<PlutoSampleRate> mSampleRateCombo;
+    private ComboBox<PlutoPortMode> mPortModeCombo;
+    private Label mPortNote;
     private ComboBox<PlutoGainMode> mGainModeCombo;
     private GainSlider mGainSlider;
+    private PlutoStreamView mStreamView;
+    private CheckBox mBandwidthAutoCheckBox;
+    private Spinner<Double> mBandwidthSpinner;
+    private ComboBox<String> mRfPortCombo;
+    private CheckBox mQuadratureCheckBox;
+    private CheckBox mRfDcCheckBox;
+    private CheckBox mBasebandDcCheckBox;
+    private Spinner<Double> mReferenceSpinner;
+    private ComboBox<Integer> mBufferSizeCombo;
+    private ComboBox<Integer> mKernelBuffersCombo;
 
     /**
      * Constructs an instance
@@ -70,10 +93,66 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
     private void init()
     {
         getTuningSection().addRow("Sample Rate", getSampleRateCombo());
+        getTuningSection().addRow("Ports", getPortModeCombo());
+        getTuningSection().addFullRow(getPortNote());
 
         TunerSection gain = addSection("Gain");
         gain.addRow("Mode", getGainModeCombo());
         gain.addRow("Gain", getGainSlider());
+        gain.addRow("Now", getStreamView().getGainLabel());
+
+        TunerSection usb = addSection("USB Stream");
+        usb.addRow("USB Load", getStreamView().getLoadRow());
+        usb.addRow("Sample Rate", getStreamView().getRateLabel());
+        usb.addRow("Drops", getStreamView().getDropsLabel());
+        usb.addRow("Buffer", getBufferSizeCombo());
+        usb.addRow("Queued Buffers", getKernelBuffersCombo());
+
+        TunerSection advanced = addSection("Advanced (AD9363)");
+        advanced.addRow("RF Bandwidth", getBandwidthSpinner(), getBandwidthAutoCheckBox());
+        advanced.addRow("RF Input", getRfPortCombo());
+        advanced.addRow("Tracking", getQuadratureCheckBox());
+        advanced.addRow("", getRfDcCheckBox());
+        advanced.addRow("", getBasebandDcCheckBox());
+        advanced.addRow("Crystal PPM", getReferenceSpinner());
+    }
+
+    private PlutoStreamView getStreamView()
+    {
+        if(mStreamView == null)
+        {
+            mStreamView = new PlutoStreamView(() -> hasTuner() ? getTuner().getController().getStreamStatistics() :
+                    null, this::getCurrentGainText);
+        }
+
+        return mStreamView;
+    }
+
+    /**
+     * Gain that the AD9363 is using now, which the AGC modes change, for the receiver(s) of this tuner.
+     */
+    private String getCurrentGainText()
+    {
+        if(!hasStartedTuner())
+        {
+            return null;
+        }
+
+        PlutoTunerController controller = getTuner().getController();
+        PlutoPortMode mode = controller.getPortMode();
+        StringBuilder sb = new StringBuilder();
+
+        if(mode.usesRx1())
+        {
+            sb.append(String.format("RX1 %.0f dB", controller.readCurrentGain(0)));
+        }
+
+        if(mode.usesRx2())
+        {
+            sb.append(sb.isEmpty() ? "" : "   ").append(String.format("RX2 %.0f dB", controller.readCurrentGain(1)));
+        }
+
+        return sb.toString();
     }
 
     @Override
@@ -85,20 +164,72 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             getSampleRateCombo().getItems().setAll(controller.getSampleRates());
             getSampleRateCombo().setValue(controller.getPlutoSampleRate());
             getSampleRateCombo().setDisable(controller.isLockedSampleRate());
+            getPortModeCombo().getItems().setAll(controller.getPortModes());
+            getPortModeCombo().setValue(controller.getPortMode());
+            getPortModeCombo().setDisable(controller.isLockedSampleRate() || controller.getPortModes().size() < 2);
+            getPortNote().setText(controller.hasSecondReceiver() ? getPortModeText(controller.getPortMode()) :
+                    SINGLE_RECEIVER_NOTE);
             getGainModeCombo().getItems().setAll(controller.getGainModes());
             getGainModeCombo().setValue(controller.getGainMode());
             getGainModeCombo().setDisable(false);
             getGainSlider().setValue(controller.getGain());
             updateGainSlider();
+
+            long bandwidth = controller.getRfBandwidth();
+            getBandwidthAutoCheckBox().setSelected(bandwidth == 0);
+            getBandwidthAutoCheckBox().setDisable(false);
+            getBandwidthSpinner().getValueFactory().setValue((bandwidth > 0 ? bandwidth :
+                    controller.getCurrentSampleRate()) / 1e6);
+            getBandwidthSpinner().setDisable(bandwidth == 0);
+            getRfPortCombo().getItems().setAll(controller.getRfPorts());
+            getRfPortCombo().setValue(controller.getRfPort());
+            getRfPortCombo().setDisable(controller.getRfPorts().isEmpty());
+            getQuadratureCheckBox().setSelected(controller.isQuadratureTracking());
+            getRfDcCheckBox().setSelected(controller.isRfDcTracking());
+            getBasebandDcCheckBox().setSelected(controller.isBasebandDcTracking());
+            getQuadratureCheckBox().setDisable(false);
+            getRfDcCheckBox().setDisable(false);
+            getBasebandDcCheckBox().setDisable(false);
+            getReferenceSpinner().getValueFactory().setValue(controller.getReferencePpm());
+            getReferenceSpinner().setDisable(!controller.isReferenceCorrectionAvailable());
+            getBufferSizeCombo().setValue(controller.getBufferSampleCount());
+            getBufferSizeCombo().setDisable(false);
+            getKernelBuffersCombo().setValue(controller.getKernelBufferCount());
+            getKernelBuffersCombo().setDisable(false);
         }
         else
         {
             getSampleRateCombo().getItems().clear();
             getSampleRateCombo().setDisable(true);
+            getPortModeCombo().getItems().clear();
+            getPortModeCombo().setDisable(true);
+            getPortNote().setText("");
             getGainModeCombo().getItems().clear();
             getGainModeCombo().setDisable(true);
             getGainSlider().setDisable(true);
+            getBandwidthAutoCheckBox().setDisable(true);
+            getBandwidthSpinner().setDisable(true);
+            getRfPortCombo().setDisable(true);
+            getQuadratureCheckBox().setDisable(true);
+            getRfDcCheckBox().setDisable(true);
+            getBasebandDcCheckBox().setDisable(true);
+            getReferenceSpinner().setDisable(true);
+            getBufferSizeCombo().setDisable(true);
+            getKernelBuffersCombo().setDisable(true);
         }
+
+        getStreamView().update();
+    }
+
+    private static String getPortModeText(PlutoPortMode mode)
+    {
+        return switch(mode)
+        {
+            case RX1 -> "Receiving on port 1 (RX1).";
+            case RX2 -> "Receiving on port 2 (RX2).  The gain below is RX2's.";
+            case BOTH -> "Port 2 is a second tuner (PlutoSDR ... RX2) with its own gain.  Both ports share this " +
+                    "tuner's frequency, PPM and sample rate: a port can only retune while the other has no channels.";
+        };
     }
 
     /**
@@ -138,6 +269,47 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         }
 
         return mSampleRateCombo;
+    }
+
+    private ComboBox<PlutoPortMode> getPortModeCombo()
+    {
+        if(mPortModeCombo == null)
+        {
+            mPortModeCombo = new ComboBox<>();
+            mPortModeCombo.setMaxWidth(Double.MAX_VALUE);
+            mPortModeCombo.setDisable(true);
+            mPortModeCombo.setTooltip(new Tooltip("Receive on port 1, port 2, or both.  With both, port 2 is a second " +
+                    "tuner on the same frequency range, for a second antenna.  The tuner restarts to change ports."));
+            mPortModeCombo.setOnAction(e -> {
+                PlutoPortMode mode = mPortModeCombo.getValue();
+
+                if(hasStartedTuner() && !isLoading() && mode != null && mode != getTuner().getController().getPortMode())
+                {
+                    //Port 2's tuner is added and removed when the tuner starts, so save the mode and restart the tuner
+                    getConfiguration().setPortMode(mode);
+                    save();
+                    DiscoveredTuner discoveredTuner = getDiscoveredTuner();
+                    mPortModeCombo.setDisable(true);
+                    ThreadPool.CACHED.submit(() -> {
+                        discoveredTuner.setEnabled(false);
+                        discoveredTuner.setEnabled(true);
+                    });
+                }
+            });
+        }
+
+        return mPortModeCombo;
+    }
+
+    private Label getPortNote()
+    {
+        if(mPortNote == null)
+        {
+            mPortNote = new Label();
+            mPortNote.setWrapText(true);
+        }
+
+        return mPortNote;
     }
 
     private ComboBox<PlutoGainMode> getGainModeCombo()
@@ -186,6 +358,265 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         return mGainSlider;
     }
 
+    private CheckBox getBandwidthAutoCheckBox()
+    {
+        if(mBandwidthAutoCheckBox == null)
+        {
+            mBandwidthAutoCheckBox = new CheckBox("Follow sample rate");
+            mBandwidthAutoCheckBox.setDisable(true);
+            mBandwidthAutoCheckBox.setTooltip(new Tooltip("Set the analog filter to the sample rate (recommended)"));
+            mBandwidthAutoCheckBox.setOnAction(e -> {
+                boolean auto = mBandwidthAutoCheckBox.isSelected();
+                getBandwidthSpinner().setDisable(auto);
+
+                if(hasTuner() && !isLoading())
+                {
+                    long bandwidth = auto ? 0 : Math.round(getBandwidthSpinner().getValue() * 1e6);
+
+                    if(applyToTuner("RF bandwidth", () -> getTuner().getController().setRfBandwidth(bandwidth)))
+                    {
+                        save();
+                    }
+                }
+            });
+        }
+
+        return mBandwidthAutoCheckBox;
+    }
+
+    private Spinner<Double> getBandwidthSpinner()
+    {
+        if(mBandwidthSpinner == null)
+        {
+            mBandwidthSpinner = createSpinner(0.2, 56.0, 5.0, 0.1, "%.2f MHz");
+            mBandwidthSpinner.setTooltip(new Tooltip("Analog low-pass filter bandwidth of the receivers (0.2 to 56 " +
+                    "MHz).  Narrower than the sample rate rejects strong signals just outside it."));
+            mBandwidthSpinner.valueProperty().addListener((observable, oldValue, value) -> {
+                if(hasTuner() && !isLoading() && value != null && !getBandwidthAutoCheckBox().isSelected() &&
+                    applyToTuner("RF bandwidth", () -> getTuner().getController()
+                        .setRfBandwidth(Math.round(value * 1e6))))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mBandwidthSpinner;
+    }
+
+    private ComboBox<String> getRfPortCombo()
+    {
+        if(mRfPortCombo == null)
+        {
+            mRfPortCombo = new ComboBox<>();
+            mRfPortCombo.setMaxWidth(Double.MAX_VALUE);
+            mRfPortCombo.setDisable(true);
+            mRfPortCombo.setTooltip(new Tooltip("AD9363 RF input.  The Pluto's receive connectors are wired to " +
+                    "A_BALANCED: other inputs are only for modified boards."));
+            mRfPortCombo.setOnAction(e -> {
+                String port = mRfPortCombo.getValue();
+
+                if(hasTuner() && !isLoading() && port != null && !port.equals(getTuner().getController().getRfPort()) &&
+                    applyToTuner("RF input [" + port + "]", () -> getTuner().getController().setRfPort(port)))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mRfPortCombo;
+    }
+
+    private CheckBox getQuadratureCheckBox()
+    {
+        if(mQuadratureCheckBox == null)
+        {
+            mQuadratureCheckBox = createTrackingCheckBox("IQ imbalance (quadrature)", "Removes the image of strong " +
+                    "signals mirrored across the center frequency");
+            mQuadratureCheckBox.setOnAction(e -> {
+                if(hasTuner() && !isLoading() && applyToTuner("quadrature tracking",
+                    () -> getTuner().getController().setQuadratureTracking(mQuadratureCheckBox.isSelected())))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mQuadratureCheckBox;
+    }
+
+    private CheckBox getRfDcCheckBox()
+    {
+        if(mRfDcCheckBox == null)
+        {
+            mRfDcCheckBox = createTrackingCheckBox("RF DC offset", "Removes the DC spike at the center frequency " +
+                    "(RF stage)");
+            mRfDcCheckBox.setOnAction(e -> {
+                if(hasTuner() && !isLoading() && applyToTuner("RF DC offset tracking",
+                    () -> getTuner().getController().setRfDcTracking(mRfDcCheckBox.isSelected())))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mRfDcCheckBox;
+    }
+
+    private CheckBox getBasebandDcCheckBox()
+    {
+        if(mBasebandDcCheckBox == null)
+        {
+            mBasebandDcCheckBox = createTrackingCheckBox("Baseband DC offset", "Removes the DC spike at the center " +
+                    "frequency (baseband stage)");
+            mBasebandDcCheckBox.setOnAction(e -> {
+                if(hasTuner() && !isLoading() && applyToTuner("baseband DC offset tracking",
+                    () -> getTuner().getController().setBasebandDcTracking(mBasebandDcCheckBox.isSelected())))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mBasebandDcCheckBox;
+    }
+
+    private static CheckBox createTrackingCheckBox(String text, String tooltip)
+    {
+        CheckBox checkBox = new CheckBox(text);
+        checkBox.setDisable(true);
+        checkBox.setTooltip(new Tooltip(tooltip + ".  On by default."));
+        return checkBox;
+    }
+
+    private Spinner<Double> getReferenceSpinner()
+    {
+        if(mReferenceSpinner == null)
+        {
+            mReferenceSpinner = createSpinner(-PlutoTunerController.REFERENCE_PPM_LIMIT,
+                    PlutoTunerController.REFERENCE_PPM_LIMIT, 0.0, 0.1, "%.2f");
+            mReferenceSpinner.setTooltip(new Tooltip("Corrects the Pluto's crystal in the Pluto itself, so the sample " +
+                    "rate is corrected too.  Positive when the crystal runs fast.  Use this or the PPM above, not " +
+                    "both: with a crystal correction set, set the PPM to 0 and let auto-PPM trim the rest."));
+            mReferenceSpinner.valueProperty().addListener((observable, oldValue, value) -> {
+                if(hasTuner() && !isLoading() && value != null &&
+                    applyToTuner("crystal correction", () -> getTuner().getController().setReferencePpm(value)))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mReferenceSpinner;
+    }
+
+    private ComboBox<Integer> getBufferSizeCombo()
+    {
+        if(mBufferSizeCombo == null)
+        {
+            mBufferSizeCombo = createIntegerCombo(PlutoTunerController.BUFFER_SIZES, value ->
+                    String.format("%,d samples", value));
+            mBufferSizeCombo.setTooltip(new Tooltip("Samples per USB buffer.  Larger buffers ride out busy moments " +
+                    "of the computer; smaller buffers update the spectrum sooner.  Default 131,072."));
+            mBufferSizeCombo.setOnAction(e -> {
+                Integer size = mBufferSizeCombo.getValue();
+
+                if(hasTuner() && !isLoading() && size != null &&
+                    applyToTuner("buffer size", () -> getTuner().getController().setBufferSampleCount(size)))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mBufferSizeCombo;
+    }
+
+    private ComboBox<Integer> getKernelBuffersCombo()
+    {
+        if(mKernelBuffersCombo == null)
+        {
+            mKernelBuffersCombo = createIntegerCombo(PlutoTunerController.KERNEL_BUFFER_COUNTS, String::valueOf);
+            mKernelBuffersCombo.setTooltip(new Tooltip("Buffers that the Pluto queues for the USB link.  More " +
+                    "buffers ride out longer pauses before samples are dropped.  Default 4."));
+            mKernelBuffersCombo.setOnAction(e -> {
+                Integer count = mKernelBuffersCombo.getValue();
+
+                if(hasTuner() && !isLoading() && count != null &&
+                    applyToTuner("queued buffers", () -> getTuner().getController().setKernelBufferCount(count)))
+                {
+                    save();
+                }
+            });
+        }
+
+        return mKernelBuffersCombo;
+    }
+
+    private static ComboBox<Integer> createIntegerCombo(List<Integer> values,
+                                                       java.util.function.Function<Integer, String> format)
+    {
+        ComboBox<Integer> combo = new ComboBox<>();
+        combo.getItems().setAll(values);
+        combo.setMaxWidth(Double.MAX_VALUE);
+        combo.setDisable(true);
+        combo.setConverter(new StringConverter<>()
+        {
+            @Override
+            public String toString(Integer value)
+            {
+                return value == null ? "" : format.apply(value);
+            }
+
+            @Override
+            public Integer fromString(String text)
+            {
+                return null;
+            }
+        });
+        return combo;
+    }
+
+    private static Spinner<Double> createSpinner(double minimum, double maximum, double value, double step,
+                                                 String format)
+    {
+        SpinnerValueFactory.DoubleSpinnerValueFactory factory =
+                new SpinnerValueFactory.DoubleSpinnerValueFactory(minimum, maximum, value, step);
+        factory.setConverter(new StringConverter<>()
+        {
+            @Override
+            public String toString(Double number)
+            {
+                return number == null ? "" : String.format(format, number);
+            }
+
+            @Override
+            public Double fromString(String text)
+            {
+                try
+                {
+                    return Double.parseDouble(text.replaceAll("[^0-9.,+-]", "").replace(',', '.'));
+                }
+                catch(Exception e)
+                {
+                    return factory.getValue();
+                }
+            }
+        });
+        Spinner<Double> spinner = new Spinner<>(factory);
+        spinner.setEditable(true);
+        spinner.setPrefWidth(130);
+        spinner.setDisable(true);
+        //Commit typed values when focus leaves the editor
+        spinner.focusedProperty().addListener((observable, wasFocused, focused) -> {
+            if(!focused)
+            {
+                spinner.increment(0);
+            }
+        });
+        return spinner;
+    }
+
     @Override
     public void save()
     {
@@ -194,17 +625,33 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             PlutoTunerConfiguration config = getConfiguration();
             saveCommonSettings(config);
 
-            if(getSampleRateCombo().getValue() instanceof PlutoSampleRate rate)
+            if(hasStartedTuner())
             {
-                config.setSampleRate(rate.getRate());
+                PlutoTunerController controller = getTuner().getController();
+
+                if(controller.getPlutoSampleRate() != null)
+                {
+                    config.setSampleRate(controller.getPlutoSampleRate().getRate());
+                }
+
+                int receiver = controller.getPrimaryReceiver();
+
+                if(controller.getGainMode() != null)
+                {
+                    config.setGainMode(receiver, controller.getGainMode());
+                }
+
+                config.setGain(receiver, controller.getGain());
+                config.setRfBandwidth(controller.getRfBandwidth());
+                config.setRfPort(controller.getRfPort());
+                config.setQuadratureTracking(controller.isQuadratureTracking());
+                config.setRfDcTracking(controller.isRfDcTracking());
+                config.setBasebandDcTracking(controller.isBasebandDcTracking());
+                config.setReferencePpm(controller.getReferencePpm());
+                config.setBufferSampleCount(controller.getBufferSampleCount());
+                config.setKernelBufferCount(controller.getKernelBufferCount());
             }
 
-            if(getGainModeCombo().getValue() instanceof PlutoGainMode mode)
-            {
-                config.setGainMode(mode);
-            }
-
-            config.setGain(getGainSlider().getValue());
             saveConfiguration();
         }
     }
@@ -215,6 +662,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         getSampleRateCombo().setDisable(!hasStartedTuner() || locked);
         getSampleRateCombo().setTooltip(new Tooltip(locked ? "Sample rate is locked.  Disable decoding channels " +
                 "to unlock." : SAMPLE_RATE_TOOLTIP));
+        getPortModeCombo().setDisable(!hasStartedTuner() || locked ||
+                getTuner().getController().getPortModes().size() < 2);
     }
 
     @Override
@@ -231,6 +680,7 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
         sb.append("<b>Model: </b>").append(info.model()).append("<br>");
         sb.append("<b>Serial: </b>").append(info.serial()).append("<br>");
         sb.append("<b>Transceiver: </b>").append(info.chip()).append("<br>");
+        sb.append("<b>Receivers: </b>").append(info.secondReceiver() ? "2 (2r2t)" : "1").append("<br>");
         sb.append("<b>Firmware: </b>").append(info.firmware()).append("<br>");
         sb.append("<b>Connection: </b>").append(info.uri()).append("<br>");
         sb.append("<b>libiio: </b>").append(info.library()).append("<br>");

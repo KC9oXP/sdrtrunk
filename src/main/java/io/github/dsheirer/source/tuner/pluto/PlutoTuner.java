@@ -56,7 +56,17 @@ public class PlutoTuner extends Tuner
     @Override
     public String getPreferredName()
     {
-        return "PlutoSDR " + getUniqueID();
+        PlutoTunerController controller = getController();
+        return getPreferredName(controller.getDeviceInfo(), controller.getPortMode() == PlutoPortMode.RX2);
+    }
+
+    /**
+     * Name of a PlutoSDR tuner: "PlutoSDR serial" for port 1 and "PlutoSDR serial RX2" for port 2, so that a channel's
+     * preferred tuner keeps meaning the same port in every port mode.
+     */
+    static String getPreferredName(PlutoDeviceInformation info, boolean port2)
+    {
+        return "PlutoSDR " + (info != null ? info.serial() : "") + (port2 ? " RX2" : "");
     }
 
     @Override
@@ -81,6 +91,7 @@ public class PlutoTuner extends Tuner
     @Override
     public int getMaximumUSBBitsPerSecond()
     {
-        return PlutoSampleRate.RATE_10_0.getRate() * LINK_BITS_PER_SAMPLE;
+        //Both receivers at the highest rate
+        return PlutoSampleRate.RATE_10_0.getRate() * LINK_BITS_PER_SAMPLE * 2;
     }
 }

@@ -200,6 +200,15 @@ class PlutoTunerTest
         configuration.setGainMode(PlutoGainMode.MANUAL);
         configuration.setGain(42);
         configuration.setFrequency(851_012_500L);
+        configuration.setPortMode(PlutoPortMode.BOTH);
+        configuration.setRx2GainMode(PlutoGainMode.FAST_ATTACK);
+        configuration.setRx2Gain(33);
+        configuration.setRfBandwidth(3_000_000);
+        configuration.setQuadratureTracking(false);
+        configuration.setRfPort("A_BALANCED");
+        configuration.setReferencePpm(-12.5);
+        configuration.setBufferSampleCount(262_144);
+        configuration.setKernelBufferCount(8);
 
         ObjectMapper mapper = new ObjectMapper();
         mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -213,6 +222,99 @@ class PlutoTunerTest
         assertEquals(42, pluto.getGain());
         assertEquals(851_012_500L, pluto.getFrequency());
         assertEquals("test", pluto.getUniqueID());
+        assertEquals(PlutoPortMode.BOTH, pluto.getPortMode());
+        assertEquals(PlutoGainMode.FAST_ATTACK, pluto.getGainMode(1));
+        assertEquals(33, pluto.getGain(1));
+        assertEquals(PlutoGainMode.MANUAL, pluto.getGainMode(0));
+        assertEquals(3_000_000, pluto.getRfBandwidth());
+        assertFalse(pluto.isQuadratureTracking());
+        assertTrue(pluto.isRfDcTracking());
+        assertEquals("A_BALANCED", pluto.getRfPort());
+        assertEquals(-12.5, pluto.getReferencePpm());
+        assertEquals(262_144, pluto.getBufferSampleCount());
+        assertEquals(8, pluto.getKernelBufferCount());
+    }
+
+    @Test
+    void port2ConfigurationSurvivesSerialization() throws Exception
+    {
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        String json = mapper.writeValueAsString(new PlutoPort2TunerConfiguration("port2"));
+        TunerConfiguration restored = mapper.readValue(json, TunerConfiguration.class);
+
+        PlutoPort2TunerConfiguration port2 = assertInstanceOf(PlutoPort2TunerConfiguration.class, restored);
+        assertEquals(TunerType.PLUTOSDR_RX2, port2.getTunerType());
+        assertEquals("port2", port2.getUniqueID());
+    }
+
+    @Test
+    void portModesSelectTheStreamChannels()
+    {
+        assertArrayEquals(new int[]{0, 1}, PlutoTunerController.getStreamChannelIndexes(PlutoPortMode.RX1));
+        assertArrayEquals(new int[]{2, 3}, PlutoTunerController.getStreamChannelIndexes(PlutoPortMode.RX2));
+        assertArrayEquals(new int[]{0, 1, 2, 3}, PlutoTunerController.getStreamChannelIndexes(PlutoPortMode.BOTH));
+        assertEquals(0, PlutoPortMode.RX1.getPrimaryReceiver());
+        assertEquals(1, PlutoPortMode.RX2.getPrimaryReceiver());
+        assertEquals(0, PlutoPortMode.BOTH.getPrimaryReceiver());
+        assertEquals(2, PlutoPortMode.BOTH.getReceiverCount());
+        assertFalse(PlutoPortMode.RX1.usesRx2());
+    }
+
+    @Test
+    void bothReceiversAreSeparated()
+    {
+        short[] samples = {2047, -2048, 1024, 0, 1, 2, 3, 4};
+        float[][] ports = PlutoTunerController.deinterleave(samples, samples.length);
+
+        assertArrayEquals(new float[]{2047f / 2048, -1.0f, 1f / 2048, 2f / 2048}, ports[0]);
+        assertArrayEquals(new float[]{0.5f, 0.0f, 3f / 2048, 4f / 2048}, ports[1]);
+    }
+
+    @Test
+    void referenceCorrectionConvertsToTheCrystalFrequency()
+    {
+        assertEquals(40_000_500L, PlutoTunerController.getReferenceFrequency(12.5, 40_000_000L));
+        assertEquals(39_999_520L, PlutoTunerController.getReferenceFrequency(-12.0, 40_000_000L));
+        assertEquals(12.5, PlutoTunerController.getReferencePpm(40_000_500L, 40_000_000L));
+        assertEquals(0.0, PlutoTunerController.getReferencePpm(40_000_000L, 40_000_000L));
+    }
+
+    @Test
+    void listAttributesAreSplit()
+    {
+        assertEquals(List.of("A_BALANCED", "B_BALANCED", "C_BALANCED"),
+                PlutoTunerController.parseList(" A_BALANCED B_BALANCED  C_BALANCED\n"));
+        assertTrue(PlutoTunerController.parseList(null).isEmpty());
+    }
+
+    @Test
+    void portNamesKeepTheirMeaningInEveryMode()
+    {
+        PlutoDeviceInformation info = new PlutoDeviceInformation("1044", "Pluto", "ad9361", "v0.38", "usb:1.2.5",
+                "0.26", true);
+
+        assertEquals("PlutoSDR 1044", PlutoTuner.getPreferredName(info, false));
+        assertEquals("PlutoSDR 1044 RX2", PlutoTuner.getPreferredName(info, true));
+    }
+
+    @Test
+    void streamStatisticsReportTheLoad()
+    {
+        PlutoStreamMonitor monitor = new PlutoStreamMonitor("test");
+        assertFalse(monitor.getStatistics().streaming());
+
+        monitor.start(2, 4_000_000, true);
+        monitor.overflow();
+        monitor.overflow();
+        PlutoStreamStatistics statistics = monitor.getStatistics();
+
+        assertTrue(statistics.streaming());
+        assertEquals(32_000_000.0, statistics.expectedBytesPerSecond());
+        assertEquals(2, statistics.overflows());
+        assertTrue(statistics.millisecondsSinceOverflow() >= 0);
+        monitor.stop();
+        assertFalse(monitor.getStatistics().streaming());
     }
 
     @Test
