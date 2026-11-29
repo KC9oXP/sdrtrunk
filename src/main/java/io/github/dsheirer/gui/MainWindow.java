@@ -41,6 +41,7 @@ import io.github.dsheirer.gui.playlist.radioreference.RadioReferencePlaylistActi
 import io.github.dsheirer.gui.settings.ViewSettingsEditorRequest;
 import io.github.dsheirer.gui.spectrum.MainSpectralDisplay;
 import io.github.dsheirer.gui.theme.ThemeManager;
+import io.github.dsheirer.gui.update.UpdateCheck;
 import io.github.dsheirer.gui.viewer.ViewRecordingViewerRequest;
 import io.github.dsheirer.icon.IconModel;
 import io.github.dsheirer.map.MapService;
@@ -165,6 +166,8 @@ public class MainWindow
     private final VBox mTop = new VBox();
     private ToolBar mToolBar;
     private MenuBar mMenuBar;
+    private UpdateCheck mUpdateCheck;
+    private boolean mUpdateCheckStarted;
     private MenuBarAutoHide mMenuBarAutoHide;
     private final List<ButtonBase> mToolbarButtons = new ArrayList<>();
     private double mSpectralDivider;
@@ -309,6 +312,12 @@ public class MainWindow
     public void show()
     {
         mStage.show();
+
+        if(!mUpdateCheckStarted && mUpdateCheck != null)
+        {
+            mUpdateCheckStarted = true;
+            mUpdateCheck.startAutomatic();
+        }
 
         if(isCompact())
         {
@@ -835,6 +844,8 @@ public class MainWindow
         Menu help = new Menu("Help", null, userGuide, reportIssue, new SeparatorMenuItem(), about);
 
         MenuBar menuBar = new MenuBar(file, view, tools, help);
+        mUpdateCheck = new UpdateCheck(() -> mStage, menuBar, this::browse);
+        help.getItems().addAll(mUpdateCheck.createMenuItems());
         menuBar.setUseSystemMenuBar(true);
         return menuBar;
     }
