@@ -111,7 +111,7 @@ public class PlutoTunerConfiguration extends TunerConfiguration
     }
 
     /**
-     * Manual gain of receiver 1 in dB, 0 to 71.
+     * Manual gain of receiver 1 in dB, 0 to 73 (the AD9363 allows 73 dB below 1.3 GHz, 71 dB to 4 GHz).
      */
     @JacksonXmlProperty(isAttribute = true, localName = "gain")
     public int getGain()
@@ -139,7 +139,7 @@ public class PlutoTunerConfiguration extends TunerConfiguration
     }
 
     /**
-     * Manual gain of receiver 2 in dB, 0 to 71.
+     * Manual gain of receiver 2 in dB, 0 to 73 (the AD9363 allows 73 dB below 1.3 GHz, 71 dB to 4 GHz).
      */
     @JacksonXmlProperty(isAttribute = true, localName = "rx2_gain")
     public int getRx2Gain()

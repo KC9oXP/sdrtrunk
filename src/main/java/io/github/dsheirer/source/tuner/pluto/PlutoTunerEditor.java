@@ -43,13 +43,16 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
 {
     private static final String SAMPLE_RATE_TOOLTIP = "Sample rate of both ports.  Rates above 6 MHz (3 MHz with " +
             "both ports) may drop samples, depending on the computer and USB controller: watch the USB Stream section.";
-    private static final String REFERENCE_TOOLTIP = "Corrects the Pluto's crystal in the Pluto itself, so the sample " +
-            "rate is corrected too.  Positive when the crystal runs fast.  This Pluto accepts %.2f to %.2f PPM; use " +
-            "the PPM under Frequency Correction for larger errors.  Use one or the other, not both.";
+    private static final String REFERENCE_TOOLTIP = "Corrects the Pluto's crystal in the Pluto itself (xo_correction), " +
+            "so the sample rate is corrected too.  Positive when the crystal runs fast.  This Pluto accepts %.2f to " +
+            "%.2f PPM.  A change retunes all of the AD9363's clocks, so the stream pauses briefly.  Use this or the PPM " +
+            "under Frequency Correction, not both.  To keep a correction in the Pluto itself across power cycles: " +
+            "ssh root@192.168.2.1, fw_setenv xo_correction <Hz>, reboot.";
     private static final String GAIN_TOOLTIP = "Manual receive gain.  Select the Manual gain mode to use it.";
     private static final String SINGLE_RECEIVER_NOTE = "This Pluto has one receiver.  To use port 2, set it to " +
-            "two-receiver mode once (ssh root@192.168.2.1, password analog):  fw_setenv attr_name compatible;  " +
-            "fw_setenv attr_val ad9361;  fw_setenv mode 2r2t;  reboot";
+            "AD9361 two-receiver mode once (ssh root@192.168.2.1, password analog):  fw_setenv attr_name compatible;  " +
+            "fw_setenv attr_val ad9361;  fw_setenv compatible ad9361;  fw_setenv mode 2r2t;  reboot.  Check with " +
+            "fw_printenv mode.  A Rev B Pluto has no second receive connector.";
     private ComboBox<PlutoSampleRate> mSampleRateCombo;
     private ComboBox<PlutoPortMode> mPortModeCombo;
     private Label mPortNote;
@@ -399,7 +402,8 @@ public class PlutoTunerEditor extends TunerEditor<PlutoTuner, PlutoTunerConfigur
             mGainSlider = new GainSlider(PlutoTunerController.GAIN_MINIMUM, PlutoTunerController.GAIN_MAXIMUM,
                     PlutoTunerController.GAIN_DEFAULT);
             mGainSlider.setDisable(true);
-            mGainSlider.setTooltip(GAIN_TOOLTIP);
+            mGainSlider.setTooltip(GAIN_TOOLTIP + "  The AD9363 limits it to 73 dB below 1.3 GHz, 71 dB to 4 GHz " +
+                    "and 62 dB above 4 GHz.");
             mGainSlider.setFormatter(value -> value + " dB");
             mGainSlider.setOnChange(gain -> {
                 if(hasTuner() && !isLoading() &&

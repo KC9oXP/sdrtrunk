@@ -80,17 +80,17 @@ public class PlutoTunerController extends TunerController
     public static final long MINIMUM_TUNABLE_FREQUENCY_HZ = 325_000_000L;
     public static final long MAXIMUM_TUNABLE_FREQUENCY_HZ = 3_800_000_000L;
     public static final long FREQUENCY_DEFAULT = 433_920_000L;
-    //Gain range that's valid across the AD9363 frequency range (the full range is -1 to 73 dB below 1.3 GHz, and -3 to
-    //71 dB above it)
+    //Manual gain slider range.  The AD9361 gain table allows -1 to 73 dB below 1.3 GHz, -3 to 71 dB to 4 GHz and -10 to
+    //62 dB above 4 GHz; getMaximumGain() caps the value written to the Pluto at the current frequency.
     public static final int GAIN_MINIMUM = 0;
-    public static final int GAIN_MAXIMUM = 71;
+    public static final int GAIN_MAXIMUM = 73;
     public static final int GAIN_DEFAULT = 50;
     //Complex samples per receiver in each USB buffer.  Larger buffers are more efficient; smaller ones lower latency.
     public static final List<Integer> BUFFER_SIZES = List.of(16_384, 32_768, 65_536, 131_072, 262_144, 524_288);
     public static final int BUFFER_SIZE_DEFAULT = 131_072;
     public static final List<Integer> KERNEL_BUFFER_COUNTS = List.of(2, 4, 8, 16);
     public static final int KERNEL_BUFFER_COUNT_DEFAULT = 4;
-    public static final double REFERENCE_PPM_LIMIT = 100.0;
+    public static final double REFERENCE_PPM_LIMIT = 200.0;
     static final String PHY_DEVICE = "ad9361-phy";
     static final String RX_DEVICE = "cf-ad9361-lpc";
     static final String LO_CHANNEL = "altvoltage0";
@@ -1066,7 +1066,7 @@ public class PlutoTunerController extends TunerController
 
                 if(mode == PlutoGainMode.MANUAL)
                 {
-                    channel.writeDouble(ATTRIBUTE_GAIN, mGain[receiver]);
+                    channel.writeDouble(ATTRIBUTE_GAIN, getApplicableGain(mGain[receiver]));
                 }
             }
         }
@@ -1079,6 +1079,28 @@ public class PlutoTunerController extends TunerController
         {
             getLock().unlock();
         }
+    }
+
+    /**
+     * Highest manual gain of the AD9361 standard gain table at a local oscillator frequency (ADI driver documentation:
+     * 73 dB from 70 to 1300 MHz, 71 dB from 1300 to 4000 MHz, 62 dB from 4000 to 6000 MHz).
+     */
+    static int getMaximumGain(long frequency)
+    {
+        if(frequency > 4_000_000_000L)
+        {
+            return 62;
+        }
+
+        return frequency > 1_300_000_000L ? 71 : 73;
+    }
+
+    /**
+     * Manual gain that the AD9363 accepts at the current frequency.
+     */
+    private int getApplicableGain(int gain)
+    {
+        return Math.min(gain, getMaximumGain(mFrequencyController.getTunedFrequency()));
     }
 
     /**
@@ -1120,7 +1142,7 @@ public class PlutoTunerController extends TunerController
 
             if(channel != null && mGainMode[receiver] == PlutoGainMode.MANUAL)
             {
-                channel.writeDouble(ATTRIBUTE_GAIN, gain);
+                channel.writeDouble(ATTRIBUTE_GAIN, getApplicableGain(gain));
             }
         }
         catch(IioException e)
