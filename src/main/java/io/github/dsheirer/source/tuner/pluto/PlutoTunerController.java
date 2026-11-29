@@ -119,6 +119,8 @@ public class PlutoTunerController extends TunerController
     private static final long OVERFLOW_CHECK_INTERVAL_NANOSECONDS = 250_000_000L;
     private static final long NOMINAL_REFERENCE_HZ = 40_000_000L;
     private static final long START_RETRY_DELAY_MILLISECONDS = 1_500;
+    //Steps of about 19 Hz through the driver's xo_correction window cover the full +/-200 PPM
+    private static final int REFERENCE_MAXIMUM_STEPS = 1_000;
     private static final IioRange DEFAULT_FREQUENCY_RANGE = new IioRange(MINIMUM_TUNABLE_FREQUENCY_HZ, 1,
             MAXIMUM_TUNABLE_FREQUENCY_HZ);
     //Without a decimating FIR filter, the AD9363 sample rate range is 25/12 MHz to 61.44 MHz
@@ -295,7 +297,9 @@ public class PlutoTunerController extends TunerController
             mRfPort = readOptional(mReceivers[0], ATTRIBUTE_RF_PORT);
             readReference();
             mLog.info("PlutoSDR RF inputs " + mRfPorts + " (using " + mRfPort + "), crystal correction range " +
-                    (mReferenceRange != null ? Arrays.toString(getReferencePpmRange()) + " PPM" : "not available"));
+                    (mReferenceRange != null ? Arrays.toString(getReferencePpmRange()) + " PPM, " + String.format("%.2f",
+                    mReferencePpm) + " PPM now, driver window " + mReferenceRange.minimum() + " to " +
+                    mReferenceRange.maximum() + " Hz" : "not available"));
 
             mSampleRate = null;
             mGainMode[0] = null;
@@ -1452,8 +1456,9 @@ public class PlutoTunerController extends TunerController
     }
 
     /**
-     * Range of the crystal correction that the device accepts, in PPM: {minimum, maximum}, or null when the
-     * correction isn't available.
+     * Range of the crystal correction that can be set, in PPM: {minimum, maximum}, or null when the correction isn't
+     * available.  The AD9361 driver only accepts a reference within a narrow window around the current one (about
+     * +/-19 Hz, 0.5 PPM, on 40 MHz), so larger corrections are made in steps through that window.
      */
     public double[] getReferencePpmRange()
     {
@@ -1464,15 +1469,20 @@ public class PlutoTunerController extends TunerController
             return null;
         }
 
-        return new double[]{Math.ceil(getReferencePpm(range.minimum(), mReferenceNominal) * 100) / 100,
-                Math.floor(getReferencePpm(range.maximum(), mReferenceNominal) * 100) / 100};
+        if(range.minimum() >= range.maximum())
+        {
+            double ppm = getReferencePpm(range.minimum(), mReferenceNominal);
+            return new double[]{ppm, ppm};
+        }
+
+        return new double[]{-REFERENCE_PPM_LIMIT, REFERENCE_PPM_LIMIT};
     }
 
     /**
      * Corrects the Pluto's reference clock (crystal) frequency.  Unlike the PPM setting that all tuners have, which
      * moves the tuned frequency, this corrects the AD9363 itself, so the sample rate is corrected as well.  Use one or
-     * the other.  The AD9363 retunes its clocks for the new reference, which it may refuse while it's streaming, so a
-     * refused change is tried again with the sample stream paused.
+     * the other.  The driver only accepts a value close to the current one (xo_correction_available), so the value is
+     * stepped through that window, with the sample stream paused, until it reaches the requested correction.
      * @param ppm correction, positive when the crystal runs fast
      * @throws SourceException if the device doesn't accept the correction
      */
@@ -1487,58 +1497,39 @@ public class PlutoTunerController extends TunerController
                 return;
             }
 
-            long reference = getReferenceFrequency(ppm, mReferenceNominal);
+            double[] limits = getReferencePpmRange();
 
-            if(reference < mReferenceRange.minimum() || reference > mReferenceRange.maximum())
+            if(ppm < limits[0] - 0.005 || ppm > limits[1] + 0.005)
             {
-                double[] range = getReferencePpmRange();
                 throw new SourceException(String.format("This PlutoSDR accepts a crystal correction of %.2f to " +
-                        "%.2f PPM.  Use the PPM setting under Frequency Correction for larger corrections.",
-                        range[0], range[1]));
+                        "%.2f PPM.  Use the PPM setting under Frequency Correction instead.", limits[0], limits[1]));
             }
 
-            try
-            {
-                mPhy.writeLong(ATTRIBUTE_REFERENCE, reference);
-            }
-            catch(IioException first)
-            {
-                if(!mStreaming)
-                {
-                    throw first;
-                }
+            long target = getReferenceFrequency(ppm, mReferenceNominal);
 
-                mLog.info("PlutoSDR refused the crystal correction while streaming - pausing the stream to apply it");
-                boolean[] applied = {false};
-                IioException[] failure = {null};
+            if(mPhy.readLong(ATTRIBUTE_REFERENCE) != target)
+            {
+                Exception[] failure = {null};
                 restartStreamFor(() -> {
                     try
                     {
-                        mPhy.writeLong(ATTRIBUTE_REFERENCE, reference);
-                        applied[0] = true;
+                        stepReference(target);
                     }
-                    catch(IioException e)
+                    catch(IioException | SourceException e)
                     {
                         failure[0] = e;
                     }
                 });
 
-                if(!applied[0])
+                if(failure[0] instanceof IioException iioException)
                 {
-                    throw failure[0] != null ? failure[0] : first;
+                    throw iioException;
                 }
-            }
-
-            //The AD9363 recalculates its clocks: set the sample rate and frequency again from the new reference
-            if(mSampleRate != null && mReceivers[0] != null)
-            {
-                mReceivers[0].writeLong(ATTRIBUTE_SAMPLE_RATE, mSampleRate.getRate());
-                writeBandwidth();
-            }
-
-            if(mLocalOscillator != null && mFrequencyController.getTunedFrequency() > 0)
-            {
-                mLocalOscillator.writeLong(ATTRIBUTE_FREQUENCY, mFrequencyController.getTunedFrequency());
+                else if(failure[0] instanceof SourceException sourceException)
+                {
+                    readAdvancedSettings();
+                    throw sourceException;
+                }
             }
 
             mReferencePpm = getReferencePpm(mPhy.readLong(ATTRIBUTE_REFERENCE), mReferenceNominal);
@@ -1551,6 +1542,48 @@ public class PlutoTunerController extends TunerController
         finally
         {
             getLock().unlock();
+        }
+    }
+
+    /**
+     * Moves xo_correction to the target in steps that stay inside the window the driver currently accepts, then
+     * sets the sample rate and frequency again from the new reference.
+     */
+    private void stepReference(long target) throws IioException, SourceException
+    {
+        for(int step = 0; step < REFERENCE_MAXIMUM_STEPS; step++)
+        {
+            long current = mPhy.readLong(ATTRIBUTE_REFERENCE);
+
+            if(current == target)
+            {
+                break;
+            }
+
+            IioRange window = IioRange.parse(mPhy.read(ATTRIBUTE_REFERENCE_AVAILABLE), mReferenceRange);
+            long next = Math.clamp(target, window.minimum(), window.maximum());
+
+            if(next == current)
+            {
+                throw new IioException(String.format("it stops at %.2f PPM (it accepts %d to %d Hz)",
+                        getReferencePpm(current, mReferenceNominal), window.minimum(), window.maximum()));
+            }
+
+            mPhy.writeLong(ATTRIBUTE_REFERENCE, next);
+        }
+
+        mReferenceRange = IioRange.parse(mPhy.read(ATTRIBUTE_REFERENCE_AVAILABLE), mReferenceRange);
+
+        //The AD9363 recalculates its clocks: set the sample rate and frequency again from the new reference
+        if(mSampleRate != null && mReceivers[0] != null)
+        {
+            mReceivers[0].writeLong(ATTRIBUTE_SAMPLE_RATE, mSampleRate.getRate());
+            writeBandwidth();
+        }
+
+        if(mLocalOscillator != null && mFrequencyController.getTunedFrequency() > 0)
+        {
+            mLocalOscillator.writeLong(ATTRIBUTE_FREQUENCY, mFrequencyController.getTunedFrequency());
         }
     }
 
